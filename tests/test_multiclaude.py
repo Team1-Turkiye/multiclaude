@@ -6,9 +6,10 @@ import calendar
 import importlib.util
 import json
 import os
+import select
 import shutil
-import subprocess
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -574,6 +575,44 @@ class MulticlaudeTest(unittest.TestCase):
         self.run_cli("run", self.write_plan([{"id": "../evil", "prompt": "x"}]))
         self.assertEqual([f.name for f in (self.run_dir() / "logs").glob("*")], [".._evil-1.json"])
         self.assertFalse((self.run_dir() / "evil-1.json").exists())
+
+    def test_watch_shows_a_finished_run_and_returns(self):
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}, {"id": "b", "prompt": "y"}]), fail=["b"])
+        out = self.run_cli("watch", timeout=30).stdout
+        self.assertIn("1/2 done", out)
+        self.assertIn("1 failed", out)
+        self.assertRegex(out, r"✓ a\s+sonnet\s+done")
+        self.assertRegex(out, r"✗ b\s+sonnet\s+failed\s+attempt 2")
+
+    def test_watch_stops_when_no_engine_is_running_an_unfinished_run(self):
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), "--no-wait", limited=self.accounts)
+        out = self.run_cli("watch", timeout=30).stdout
+        self.assertIn("0/1 done", out)
+        self.assertIn("No multiclaude process is running this run", out)
+
+    def test_watch_follows_a_live_run_until_the_engine_is_gone(self):
+        pidfile = self.tmp / "pids.txt"
+        engine = subprocess.Popen([sys.executable, str(ENGINE), "run", self.write_plan([{"id": "a", "prompt": "x"}])],
+                                  cwd=self.project, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  env=self.cli_env(env={"FAKE_HANG_TASKS": "a", "FAKE_PIDFILE": str(pidfile)}))
+        watcher = None
+        try:
+            self.assertTrue(wait_for(lambda: pidfile.exists() and len(pidfile.read_text().split()) == 2),
+                            "the worker never started")
+            watcher = subprocess.Popen([sys.executable, str(ENGINE), "watch", "--interval", "0.5"], cwd=self.project,
+                                       stdout=subprocess.PIPE, text=True, env=self.cli_env())
+            self.assertTrue(select.select([watcher.stdout], [], [], 20)[0], "watch printed nothing")
+            self.assertIn("1 running", watcher.stdout.readline())
+            self.assertIsNone(watcher.poll(), "watch must keep following a run that is still going")
+            engine.send_signal(signal.SIGINT)  # the engine goes away, taking its worker with it
+            engine.wait(timeout=30)
+            rest = watcher.communicate(timeout=30)[0]
+        finally:
+            for proc in (engine, watcher):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+        self.assertIn("No multiclaude process is running this run", rest)
+        self.assertEqual(watcher.returncode, 0)
 
     def test_version_is_reported(self):
         self.assertRegex(self.run_cli("--version").stdout, r"^multiclaude \d+\.\d+\.\d+")

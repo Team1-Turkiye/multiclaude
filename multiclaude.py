@@ -8,6 +8,7 @@ Commands:
   multiclaude run plan.json        run a plan
   multiclaude resume [run_dir]     continue the latest (or given) unfinished run
   multiclaude status [run_dir]     print the run report
+  multiclaude watch [run_dir]      follow a run until it ends
   multiclaude accounts             list discovered accounts
 
 Plan format (JSON):
@@ -729,6 +730,55 @@ def report(run: Run) -> str:
 
 # ---------------------------------------------------------------- cli
 
+TERMINAL = ("done", "partial", "failed", "skipped")
+
+
+def engine_running(run_dir: Path) -> bool:
+    """Is a multiclaude process holding this run's lock?"""
+    with open(run_dir / ".lock", "w") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def status_lines(run: Run) -> list:
+    ts = list(run.tasks.values())
+
+    def count(*states) -> int:
+        return sum(t["status"] in states for t in ts)
+
+    head = f"{count('done')}/{len(ts)} done · {count('running')} running · {count('pending')} waiting"
+    for state in ("partial", "failed", "skipped"):
+        if count(state):
+            head += f" · {count(state)} {state}"
+    lines = [head + f" · ${sum(t['cost'] for t in ts):.2f}"]
+    marks = {"done": "✓", "partial": "◐", "failed": "✗", "skipped": "⤼", "running": "▶", "pending": "·"}
+    for t in ts:
+        last = t["attempts"][-1] if t["attempts"] else None
+        note = f"attempt {len(t['attempts'])}, last: {last.get('kind') or 'error'}" if last else ""
+        lines.append(f"  {marks[t['status']]} {t['id']:<22} {t['tier']:<7} {t['status']:<8} {note}".rstrip())
+    return lines
+
+
+def watch(run_dir: Path, interval: float) -> None:
+    """Print the state of a run whenever it changes, until it ends or no engine is running it any more."""
+    shown = None
+    while True:
+        run = Run(run_dir)
+        lines = status_lines(run)
+        if lines != shown:
+            print(f"[{datetime.now():%H:%M:%S}] " + "\n".join(lines), flush=True)
+            shown = lines
+        if all(t["status"] in TERMINAL for t in run.tasks.values()):
+            return
+        if not engine_running(run_dir):
+            print("No multiclaude process is running this run. Continue with `multiclaude resume`.", flush=True)
+            return
+        time.sleep(interval)
+
+
 def require_claude_cli() -> None:
     if not shutil.which(CLAUDE_BIN):
         sys.exit(f"Cannot find the Claude Code CLI ('{CLAUDE_BIN}'). Install it, put it on PATH, "
@@ -788,6 +838,9 @@ def main() -> None:
         p.add_argument("--max-budget-usd", type=float, help="spending limit per worker call, for tasks without "
                        "their own max_budget_usd (env: MULTICLAUDE_MAX_BUDGET_USD)")
     sub.add_parser("status").add_argument("target", nargs="?")
+    w = sub.add_parser("watch", help="follow a run until it ends")
+    w.add_argument("target", nargs="?", help="run directory (default: the latest run)")
+    w.add_argument("--interval", type=float, default=2.0, help="seconds between checks")
     sub.add_parser("accounts")
     args = ap.parse_args()
     cwd = Path.cwd()
@@ -811,6 +864,13 @@ def main() -> None:
     elif args.cmd == "resume":
         require_claude_cli()
         execute_run(Run(Path(args.target) if args.target else latest_run(cwd)), args)
+    elif args.cmd == "watch":
+        if args.interval <= 0:
+            ap.error("--interval must be greater than 0")
+        try:
+            watch(Path(args.target) if args.target else latest_run(cwd), args.interval)
+        except KeyboardInterrupt:
+            pass
     elif args.cmd == "status":
         print(report(Run(Path(args.target) if args.target else latest_run(cwd))))
 
