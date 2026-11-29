@@ -292,6 +292,57 @@ class MulticlaudeTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: not any(pid_alive(p) for p in pids), 10), "a worker process survived")
         self.assertIn(self.state()["tasks"]["a"]["status"], ("pending", "running"))
 
+    # ------------------------------------------------------------------ sessions
+
+    def test_a_worker_that_dies_without_output_is_resumed_in_the_same_session(self):
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), env={"FAKE_DIE_ONCE": "a"})
+        died, done = [c for c in self.calls() if c["task"] == "a"]
+        self.assertEqual((died["event"], done["event"]), ("died", "done"))
+        self.assertTrue(died["new_session"], "the engine chooses the session id itself")
+        self.assertEqual(done["resume"], died["new_session"], "the retry must continue the session that died")
+        self.assertEqual(self.state()["tasks"]["a"]["session_id"], died["new_session"])
+
+    def test_run_continues_the_same_session_after_the_engine_was_killed(self):
+        pidfile = self.tmp / "pids.txt"
+        plan = self.write_plan([{"id": "a", "prompt": "x"}])
+        engine = subprocess.Popen([sys.executable, str(ENGINE), "run", plan], cwd=self.project,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  env=self.cli_env(env={"FAKE_HANG_TASKS": "a", "FAKE_PIDFILE": str(pidfile)}))
+        try:
+            self.assertTrue(wait_for(lambda: pidfile.exists() and len(pidfile.read_text().split()) == 2),
+                            "the worker never started")
+            worker = int(pidfile.read_text().split()[0])
+            engine.kill()  # kill -9: nothing gets a chance to clean up
+            engine.wait(timeout=10)
+        finally:
+            if engine.poll() is None:
+                engine.kill()
+            os.killpg(worker, signal.SIGKILL)
+        sid = self.state()["tasks"]["a"]["session_id"]
+        self.assertTrue(sid, "the session id must be on disk before the worker is started")
+        self.run_cli("resume")
+        last = self.calls()[-1]
+        self.assertEqual((last["event"], last["resume"]), ("done", sid))
+        self.assertEqual(self.state()["tasks"]["a"]["status"], "done")
+
+    def test_a_lost_transcript_starts_a_new_session_with_the_same_id(self):
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), "--no-wait", limited=self.accounts)
+        sid = self.state()["tasks"]["a"]["session_id"]
+        for transcript in Path(self.tmp).glob("account*/projects/*/*.jsonl"):
+            transcript.unlink()
+        self.run_cli("resume")
+        last = self.calls()[-1]
+        self.assertEqual(last["event"], "done", self.calls())
+        self.assertEqual((last["new_session"], last["resume"]), (sid, None))
+
+    def test_migrating_a_session_keeps_the_project_folder_name_of_the_source(self):
+        engine = load_engine()
+        src, dst = self.tmp / "src", self.tmp / "dst"
+        (src / "projects" / "some-other-slug").mkdir(parents=True)
+        (src / "projects" / "some-other-slug" / "abc.jsonl").write_text("{}\n")
+        self.assertTrue(engine.migrate_session("abc", str(src), str(dst), str(self.project)))
+        self.assertTrue((dst / "projects" / "some-other-slug" / "abc.jsonl").exists())
+
     # ------------------------------------------------------------------ the default account (~/.claude)
 
     def make_home(self, *, home_json=False, dir_json=False, second=False):

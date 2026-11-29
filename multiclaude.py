@@ -39,6 +39,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -57,6 +58,9 @@ Other workers are editing other files at the same time.
 - Be token-efficient: don't re-read files needlessly, no long explanations, no unrequested extras.
 - If a decision is genuinely ambiguous, pick the most sensible default and record it in `notes`.
 - Your final answer is a structured report for the orchestrator: concise and factual."""
+
+RESUME_PROMPT = ("Your previous session was interrupted (usage limit / error). Files you already wrote are "
+                 "still on disk. Check where you left off and FINISH the task, then give the final report.")
 
 REPORT_SCHEMA = {
     "type": "object",
@@ -147,8 +151,7 @@ def migrate_session(sid: str, src_dir: str, dst_dir: str, cwd: str) -> bool:
     src = session_file(src_dir, cwd, sid)
     if not src:
         return False
-    slug = re.sub(r"[^a-zA-Z0-9]", "-", os.path.realpath(cwd))
-    dst = Path(dst_dir) / "projects" / slug / f"{sid}.jsonl"
+    dst = Path(dst_dir) / "projects" / src.parent.name / f"{sid}.jsonl"  # same project folder name as the source
     if src.resolve() != dst.resolve():
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
@@ -279,7 +282,7 @@ def build_prompt(run: Run, t: dict) -> str:
     return "\n".join(parts)
 
 
-def call_claude(account: dict, t: dict, prompt: str, cwd: str, resume_sid: str | None, timeout: int) -> dict:
+def call_claude(account: dict, t: dict, prompt: str, cwd: str, sid: str, resume: bool, timeout: int) -> dict:
     cmd = [CLAUDE_BIN, "-p", "--model", MODELS[t["tier"]], "--output-format", "json",
            "--permission-mode", "bypassPermissions",
            # token savings: no MCP servers, skill listing, or user plugins/hooks
@@ -291,8 +294,7 @@ def call_claude(account: dict, t: dict, prompt: str, cwd: str, resume_sid: str |
         cmd.append("--disable-slash-commands")
     if t.get("effort"):
         cmd += ["--effort", t["effort"]]
-    if resume_sid:
-        cmd += ["--resume", resume_sid]
+    cmd += ["--resume", sid] if resume else ["--session-id", sid]
     env = {**os.environ, "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "PYTHONDONTWRITEBYTECODE": "1"}
     for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
         env.pop(k, None)
@@ -378,20 +380,22 @@ class Scheduler:
 
     def _execute(self, t: dict, account: dict) -> None:
         run = self.run
-        resume_sid = t.get("session_id")
-        if resume_sid and t.get("account") and t["account"] != account["dir"]:
-            if migrate_session(resume_sid, t["account"], account["dir"], run.cwd):
-                log(f"⇄ {t['id']} session moved {Path(t['account']).name} → {Path(account['dir']).name}")
-            else:
-                resume_sid = None
-        prompt = ("Your previous session was interrupted (usage limit / error). Files you already wrote are "
-                  "still on disk. Check where you left off and FINISH the task, then give the final report."
-                  if resume_sid else build_prompt(run, t))
-        t["account"] = account["dir"]
+        sid, resume = t.get("session_id"), False
+        if sid:
+            src = t.get("account")
+            if src and src != account["dir"] and migrate_session(sid, src, account["dir"], run.cwd):
+                log(f"⇄ {t['id']} session moved {Path(src).name} → {Path(account['dir']).name}")
+            resume = session_file(account["dir"], run.cwd, sid) is not None  # no transcript: start over, same id
+        else:
+            sid = str(uuid.uuid4())
+        with lock:
+            t["session_id"], t["account"] = sid, account["dir"]
+            run.save()  # on disk before the worker starts, so even a crash or kill -9 leaves a session to resume
+        prompt = RESUME_PROMPT if resume else build_prompt(run, t)
         model_label = t["tier"] + (f"/{t['effort']}" if t.get("effort") else "")
-        log(f"▶ {t['id']} [{model_label}] @ {account['email']}" + (" (resume)" if resume_sid else ""))
+        log(f"▶ {t['id']} [{model_label}] @ {account['email']}" + (" (resume)" if resume else ""))
         t0 = time.time()
-        data = call_claude(account, t, prompt, run.cwd, resume_sid, self.timeout)
+        data = call_claude(account, t, prompt, run.cwd, sid, resume, self.timeout)
         dt = time.time() - t0
         if SHUTTING_DOWN.is_set():  # the engine is exiting and stopped this worker: leave the task for `resume`
             with lock:
@@ -410,6 +414,8 @@ class Scheduler:
                 t["status"] = "pending"
                 log(f"⛔ {account['email']} hit its limit → {t['id']} will continue on another account")
             elif data.get("is_error") or not data.get("structured_output"):
+                if re.search(r"no conversation found|already in use", str(data.get("result")), re.I):
+                    t["session_id"] = None  # this session cannot be used: the next attempt starts a new one
                 errors = sum(1 for a in t["attempts"] if a["error"] and not LIMIT_RE.search(a["error"]))
                 if errors < 2:
                     t["status"] = "pending"
