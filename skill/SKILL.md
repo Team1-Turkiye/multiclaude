@@ -33,9 +33,10 @@ Write `.multiclaude/plan-<name>.json` in the project root (format: `multiclaude 
 **Rules for spending the fewest tokens in the least time:**
 - Each worker has a fixed startup cost of about 20k tokens. **Don't spawn a worker for a tiny job.** Do 1–2 file / few-minute jobs yourself, or merge them into a related task.
 - Typical plan size is 3–8 tasks. Use as few tasks as still allow parallel work.
-- **The `files` scopes of tasks running at the same time must not overlap.** Everyone works in the same tree. Put shared files (types, schema, package.json, route registry) in one early foundation task, and have the other tasks `depends_on` it.
+- **The `files` scopes of tasks running at the same time must not overlap.** Everyone works in the same tree. The engine rejects such a plan with a `Plan error`, so give each task its own folders and order the rest with `depends_on`. Put shared files (types, schema, package.json, route registry) in one early foundation task, and have the other tasks `depends_on` it.
 - Use `depends_on` only for real dependencies. Unnecessary chaining kills parallelism.
 - Each `prompt` must stand alone. Workers don't see this chat, only `context`, their own prompt, and the summaries of the tasks they depend on. Include what to do, where, the interface/contract details, and acceptance criteria ("done when: ... tests pass"). Keep it short and specific.
+- For an open-ended task that could run away (exploration, a hard bug), set `"max_budget_usd"`. A task that reaches it fails instead of being retried.
 - Put shared decisions (stack, naming, folder structure, API format, design tokens) in `context` once. Don't repeat them in every prompt.
 - Each UI task should say which existing components/styles to use, and use `"use_skills": true` if needed (skills are off by default to save tokens).
 
@@ -65,6 +66,7 @@ When the run ends, read the report the engine printed (also in `.multiclaude/<ru
 3. Make sure the decisions in the workers' `notes` are consistent. Fix contradictions.
 4. Fix small problems yourself. For large missing or broken parts, write a short follow-up plan (only the needed tasks) and run `multiclaude run` again.
 5. If anything is `failed`/`skipped`/`partial`, find the cause (for `partial`, read its notes) and either rerun it or do it yourself.
+6. Look at any `⚠ Outside its scope` line in the report: that worker touched files another task owns. Check those diffs for conflicts.
 
 ## 5. Final report (in the chat, in the user's language)
 Short and clear:

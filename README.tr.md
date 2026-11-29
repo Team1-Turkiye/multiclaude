@@ -136,7 +136,7 @@ Seçenekler ve plan formatının tamamı için [İngilizce README](README.md#cli
 
 ## Güvenlik
 
-- **Worker'lar çalışma klasöründe `--permission-mode bypassPermissions` ile çalışıyor**, yani dosya düzenleyip komut çalıştırırken izin istemiyorlar. Talimatları gereği git geçmişine dokunamıyor ve kendi alanları dışındaki dosyaları düzenleyemiyorlar. Yine de temiz bir commit'ten başla ve sadece güvendiğin repolarda kullan.
+- **Worker'lar çalışma klasöründe `--permission-mode bypassPermissions` ile çalışıyor**, yani dosya düzenleyip komut çalıştırırken izin istemiyorlar. Talimatları gereği git geçmişine dokunamıyor ve kendi alanları dışındaki dosyaları düzenleyemiyorlar. Git kısmı zorunlu kılınıyor: `commit`, `reset`, `checkout`, `switch`, `restore`, `stash`, `clean`, `rebase`, `merge`, `cherry-pick`, `revert`, `pull` ve `push` worker'lara kapalı (`git -C . commit` gibi biçimler dahil). Bu bir koruma bariyeri, kum havuzu değil: worker git'e başka bir yoldan, örneğin bir betik üzerinden, yine de ulaşabilir. Kapsam sonradan kontrol ediliyor: worker'ın `files` alanı dışında bildirdiği dosyalar raporda işaretleniyor. Aynı anda çalışabilen iki görev aynı dosyaları sahiplenirse plan reddediliyor. `max_budget_usd` ile görev başına harcama sınırı konabiliyor. Yine de temiz bir commit'ten başla ve sadece güvendiğin repolarda kullan.
 - **Otomatik commit atılmıyor.**
 - **Raporlardaki maliyetler tahmin.** CLI'nin verdiği API-eşdeğeri rakamlar, gerçek fatura değil.
 - **Sadece kullanma hakkın olan hesapları kullan**, örneğin kişisel ve iş hesapların. Kullanımının [Anthropic şartlarına](https://www.anthropic.com/legal) uyduğundan emin ol. Bu, bağımsız bir topluluk projesi; Anthropic ile bağlantısı yok ve Anthropic tarafından desteklenmiyor.
