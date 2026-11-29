@@ -40,14 +40,20 @@ import sys
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 CLAUDE_BIN = os.environ.get("MULTICLAUDE_CLAUDE_BIN", "claude")
 MODELS = {"opus": "opus", "sonnet": "sonnet", "haiku": "haiku"}
 LIMIT_RE = re.compile(r"usage limit|rate limit|limit reached|hit your limit|quota|"
-                      r"requires usage credits|out of (extra )?usage|429|overloaded", re.I)
-LIMIT_COOLDOWN = int(os.environ.get("MULTICLAUDE_COOLDOWN", 15 * 60))  # a limited account is retried after this long
+                      r"requires usage credits|out of (extra )?usage", re.I)
+AUTH_RE = re.compile(r"invalid api key|please run /login|not logged in|oauth token.{0,40}(expired|revoked)|"
+                     r"authentication_error|invalid authentication", re.I)
+TRANSIENT_RE = re.compile(r"overloaded|service unavailable|bad gateway|gateway time-?out|temporarily unavailable", re.I)
+LIMIT_COOLDOWN = int(os.environ.get("MULTICLAUDE_COOLDOWN", 15 * 60))  # fallback when a limit message has no reset time
+RETRY_DELAY = int(os.environ.get("MULTICLAUDE_RETRY_DELAY", 30))  # seconds, times the attempt, after a transient API error
+MAX_TRANSIENT = 5  # transient API errors per task before it is given up
 WAIT_POLL = int(os.environ.get("MULTICLAUDE_WAIT_POLL", 5 * 60))  # poll interval when every account is limited
 
 WORKER_RULES = """You are one worker in a parallel team of AI engineers sharing ONE working tree.
@@ -324,9 +330,56 @@ def call_claude(account: dict, t: dict, prompt: str, cwd: str, sid: str, resume:
         return {"is_error": True, "result": (out + "\n" + err).strip()[-1500:]}
 
 
-def is_limit(data: dict) -> bool:
-    return bool(data.get("is_error")) and (data.get("api_error_status") == 429
-                                           or bool(LIMIT_RE.search(str(data.get("result", "")))))
+def classify(data: dict) -> str:
+    """What a worker call ended in: ok, limit (this account is out of usage), auth (this account is not logged in),
+    transient (the API is overloaded or down, any account would do), timeout, or error."""
+    if data.get("_timeout"):
+        return "timeout"
+    if not data.get("is_error"):
+        return "ok" if data.get("structured_output") else "error"
+    status, text = data.get("api_error_status"), str(data.get("result", ""))
+    if status in (401, 403) or AUTH_RE.search(text):
+        return "auth"
+    if status == 429 or LIMIT_RE.search(text):
+        return "limit"
+    if status in (500, 502, 503, 504, 529) or TRANSIENT_RE.search(text):
+        return "transient"
+    return "error"
+
+
+def limit_reset(text: str, now: float | None = None) -> float | None:
+    """When a usage-limit message says the limit resets (epoch seconds): `...|1790000000` or `resets 3pm (Zone)`."""
+    now = time.time() if now is None else now
+    m = re.search(r"\|(\d{10})\b", text)
+    if m:
+        return float(m.group(1))
+    m = re.search(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*\(([^)]+)\))?", text, re.I)
+    if not m or not 1 <= int(m.group(1)) <= 12 or int(m.group(2) or 0) > 59:
+        return None
+    hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
+    try:
+        zone = ZoneInfo(m.group(4)) if m.group(4) else None
+    except Exception:  # unknown zone name: read the time as local time
+        zone = None
+    at = datetime.fromtimestamp(now, zone).replace(hour=hour, minute=int(m.group(2) or 0), second=0, microsecond=0)
+    if at.timestamp() <= now:
+        at += timedelta(days=1)
+    return at.timestamp()
+
+
+def cooldown_until(text: str, now: float | None = None) -> float:
+    """Until when a limited account is left alone: its reset time, else the fixed cooldown."""
+    now = time.time() if now is None else now
+    reset = limit_reset(text, now)
+    if reset is not None and now < reset <= now + 8 * 86400:
+        return reset + 60  # a minute of margin
+    return now + LIMIT_COOLDOWN
+
+
+def login_hint(account: dict) -> str:
+    if account.get("implicit_config"):
+        return "run `claude` and log in with /login"
+    return f"run `CLAUDE_CONFIG_DIR={account['dir']} claude` and log in with /login"
 
 
 # ---------------------------------------------------------------- scheduler
@@ -338,7 +391,7 @@ class Scheduler:
 
     def pick_account(self, prefer_not: str | None = None) -> dict | None:
         now = time.time()
-        free = [a for a in self.accounts if a["limited_until"] <= now]
+        free = [a for a in self.accounts if not a.get("disabled") and a["limited_until"] <= now]
         if not free:
             return None
         free.sort(key=lambda a: (a["dir"] == prefer_not, a["running"], a["started"]))
@@ -355,7 +408,7 @@ class Scheduler:
                 t["report"] = {"summary": "A task it depends on failed."}
                 self.run.save()
                 log(f"⤼ {t['id']} skipped (dependency failed)")
-            elif all(s in ("done", "partial") for s in dep_status):
+            elif all(s in ("done", "partial") for s in dep_status) and t.get("not_before", 0) <= time.time():
                 out.append(t)
         # start opus/critical work first (usually takes longer)
         out.sort(key=lambda t: t["tier"] != "opus")
@@ -408,24 +461,41 @@ class Scheduler:
             t["cost"] += data.get("total_cost_usd") or 0.0
             if data.get("session_id"):
                 t["session_id"] = data["session_id"]
-            t["attempts"].append({"account": account["email"], "seconds": round(dt),
-                                  "error": str(data.get("result"))[:300] if data.get("is_error") else None})
-            if is_limit(data):
-                account["limited_until"] = time.time() + LIMIT_COOLDOWN
+            kind, text = classify(data), str(data.get("result"))
+            t["attempts"].append({"account": account["email"], "seconds": round(dt), "kind": kind,
+                                  "error": text[:300] if data.get("is_error") else None})
+
+            def give_up(why: str) -> None:
+                t["status"] = "failed"
+                t["report"] = {"status": "failed", "summary": why[:500], "files_changed": [],
+                               "verification": "", "notes": ""}
+                log(f"✗ {t['id']} failed")
+
+            if kind == "limit":
+                account["limited_until"] = cooldown_until(text)
                 t["status"] = "pending"
-                log(f"⛔ {account['email']} hit its limit → {t['id']} will continue on another account")
-            elif data.get("is_error") or not data.get("structured_output"):
-                if re.search(r"no conversation found|already in use", str(data.get("result")), re.I):
-                    t["session_id"] = None  # this session cannot be used: the next attempt starts a new one
-                errors = sum(1 for a in t["attempts"] if a["error"] and not LIMIT_RE.search(a["error"]))
-                if errors < 2:
-                    t["status"] = "pending"
-                    log(f"⚠ {t['id']} error, retrying: {str(data.get('result'))[:150]}")
+                log(f"⛔ {account['email']} hit its limit (back in {(account['limited_until'] - time.time()) / 60:.0f}"
+                    f" min) → {t['id']} will continue on another account")
+            elif kind == "auth":
+                account["disabled"] = True
+                t["status"] = "pending"
+                log(f"⛔ {account['email']} is not logged in ({text[:80]}). Skipping it for this run; "
+                    f"{login_hint(account)}.")
+            elif kind == "transient":
+                tries = sum(1 for a in t["attempts"] if a.get("kind") == "transient")
+                if tries < MAX_TRANSIENT:
+                    t["status"], t["not_before"] = "pending", time.time() + RETRY_DELAY * tries
+                    log(f"⚠ {t['id']}: the API is overloaded or unavailable, retrying in {RETRY_DELAY * tries}s")
                 else:
-                    t["status"] = "failed"
-                    t["report"] = {"status": "failed", "summary": str(data.get("result"))[:500],
-                                   "files_changed": [], "verification": "", "notes": ""}
-                    log(f"✗ {t['id']} failed")
+                    give_up(text)
+            elif kind in ("error", "timeout"):
+                if re.search(r"no conversation found|already in use", text, re.I):
+                    t["session_id"] = None  # this session cannot be used: the next attempt starts a new one
+                if sum(1 for a in t["attempts"] if a.get("kind") in ("error", "timeout")) < 2:
+                    t["status"] = "pending"
+                    log(f"⚠ {t['id']} error, retrying: {text[:150]}")
+                else:
+                    give_up(text)
             else:
                 rep = data["structured_output"]
                 t["report"] = rep
@@ -466,11 +536,15 @@ class Scheduler:
                 active += 1
                 started = True
             if ready and active == 0 and not started:
-                # every account is limited
+                usable = [a for a in self.accounts if not a.get("disabled")]
+                if not usable:
+                    log("⛔ No account is logged in any more. Fix the logins, then continue with `multiclaude resume`.")
+                    return
+                # every usable account is limited
                 if not self.wait:
                     log("⛔ All accounts are limited. Continue later with `multiclaude resume`.")
                     return
-                soonest = min(a["limited_until"] for a in self.accounts) - time.time()
+                soonest = min(a["limited_until"] for a in usable) - time.time()
                 log(f"⏳ All accounts are limited, retrying in {max(soonest, 0) / 60:.0f} min…")
                 time.sleep(max(min(soonest, WAIT_POLL), 30))
                 continue

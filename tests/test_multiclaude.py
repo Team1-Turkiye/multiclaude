@@ -2,6 +2,7 @@
 
 Run with:  python3 -m unittest discover -s tests -v
 """
+import calendar
 import importlib.util
 import json
 import os
@@ -291,6 +292,113 @@ class MulticlaudeTest(unittest.TestCase):
         self.assertIn("multiclaude resume", err)
         self.assertTrue(wait_for(lambda: not any(pid_alive(p) for p in pids), 10), "a worker process survived")
         self.assertIn(self.state()["tasks"]["a"]["status"], ("pending", "running"))
+
+    # ------------------------------------------------------------------ telling errors apart
+
+    def test_classify_tells_limits_logins_and_outages_apart(self):
+        classify = load_engine().classify
+        ok = {"is_error": False, "structured_output": {"status": "done"}}
+        cases = [
+            (ok, "ok"),
+            ({"is_error": False}, "error"),
+            ({"_timeout": True, "is_error": True}, "timeout"),
+            ({"is_error": True, "api_error_status": 429, "result": "x"}, "limit"),
+            ({"is_error": True, "result": "Claude AI usage limit reached|1790000000"}, "limit"),
+            ({"is_error": True, "result": "You've hit your limit · resets 3pm (Europe/Istanbul)"}, "limit"),
+            ({"is_error": True, "api_error_status": 401, "result": "x"}, "auth"),
+            ({"is_error": True, "result": "Invalid API key · Please run /login"}, "auth"),
+            ({"is_error": True, "result": "OAuth token has expired. Please run /login"}, "auth"),
+            ({"is_error": True, "api_error_status": 529, "result": "x"}, "transient"),
+            ({"is_error": True, "result": "Overloaded"}, "transient"),
+            ({"is_error": True, "result": "Service Unavailable"}, "transient"),
+            ({"is_error": True, "result": "Tool crashed"}, "error"),
+            ({"is_error": True, "result": "failed at line 429 of build.log"}, "error"),  # "429" alone is not a limit
+        ]
+        for data, expected in cases:
+            with self.subTest(data=data):
+                self.assertEqual(classify(data), expected)
+
+    def test_limit_reset_time_is_read_from_the_message(self):
+        engine = load_engine()
+        now = calendar.timegm((2026, 11, 29, 10, 0, 0))  # 10:00 UTC
+        day = 86400
+
+        def at(hour, minute):
+            return float(calendar.timegm((2026, 11, 29, hour, minute, 0)))
+
+        cases = [
+            ("usage limit reached|1790000000", 1790000000.0),
+            ("hit your limit · resets 3pm (UTC)", at(15, 0)),
+            ("resets 3:30pm (UTC)", at(15, 30)),
+            ("resets 9am (UTC)", at(9, 0) + day),        # already past today: tomorrow
+            ("resets 12am (UTC)", at(0, 0) + day),
+            ("resets 12pm (UTC)", at(12, 0)),
+            ("5-hour limit reached", None),
+            ("resets 13pm (UTC)", None),
+            ("resets 3:75pm (UTC)", None),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(engine.limit_reset(text, now), expected)
+
+    def test_cooldown_follows_the_reset_time_and_falls_back_to_a_fixed_one(self):
+        engine = load_engine()
+        now = calendar.timegm((2026, 11, 29, 10, 0, 0))
+        self.assertEqual(engine.cooldown_until(f"usage limit reached|{now + 3 * 3600}", now), now + 3 * 3600 + 60)
+        for text in ("usage limit reached", f"usage limit reached|{now - 100}",
+                     f"usage limit reached|{now + 30 * 86400}"):  # no time, already past, absurdly far
+            with self.subTest(text=text):
+                self.assertEqual(engine.cooldown_until(text, now), now + engine.LIMIT_COOLDOWN)
+
+    def test_account_is_cooled_down_until_the_reset_time_in_the_message(self):
+        engine = load_engine()
+        reset = int(time.time()) + 3 * 3600
+        run = engine.Run.create({"name": "r", "tasks": [{"id": "a", "prompt": "x"}]}, self.project)
+        accounts = [{"dir": d, "email": f"user{i}@example.com", "implicit_config": False,
+                     "running": 0, "started": 0, "limited_until": 0} for i, d in enumerate(self.accounts[:2])]
+
+        def fake_call(account, t, prompt, cwd, sid, resume, timeout):
+            if account is accounts[0]:
+                return {"is_error": True, "session_id": sid, "result": f"Claude AI usage limit reached|{reset}"}
+            return {"is_error": False, "session_id": sid, "structured_output": {
+                "status": "done", "summary": "ok", "files_changed": [], "verification": "", "notes": ""}}
+
+        scheduler = engine.Scheduler(run, accounts, parallel=1, timeout=5, wait=False)
+        with mock.patch.object(engine, "call_claude", fake_call):
+            thread = threading.Thread(target=scheduler.loop, daemon=True)
+            thread.start()
+            thread.join(30)
+        self.assertEqual(run.tasks["a"]["status"], "done")
+        self.assertEqual(accounts[0]["limited_until"], reset + 60)
+
+    def test_account_that_is_not_logged_in_is_skipped_for_the_rest_of_the_run(self):
+        plan = self.write_plan([{"id": "a", "prompt": "x"}, {"id": "b", "prompt": "y"}, {"id": "c", "prompt": "z"}])
+        p = self.run_cli("run", plan, "--parallel", "1", env={"FAKE_AUTH_FAIL_ACCOUNTS": self.accounts[0]})
+        self.assertTrue(all(t["status"] == "done" for t in self.state()["tasks"].values()))
+        self.assertEqual(len([c for c in self.calls() if c["event"] == "auth"]), 1, "tried once, then left alone")
+        self.assertIn("not logged in", p.stderr)
+        self.assertIn("claude", p.stderr)
+
+    def test_run_stops_with_a_clear_message_when_no_account_is_logged_in(self):
+        p = self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), timeout=60,
+                         env={"FAKE_AUTH_FAIL_ACCOUNTS": ",".join(self.accounts)})
+        self.assertIn("No account is logged in", p.stderr)
+        self.assertEqual(self.state()["tasks"]["a"]["status"], "pending")
+
+    def test_an_overloaded_api_is_retried_without_cooling_down_the_account(self):
+        self.accounts = self.accounts[:1]  # one account: a cooldown would stall the run
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), timeout=60,
+                     env={"FAKE_OVERLOAD_FIRST": "3", "MULTICLAUDE_RETRY_DELAY": "0"})
+        events = [c["event"] for c in self.calls()]
+        self.assertEqual(events, ["overloaded"] * 3 + ["done"], "overload must not use up the error retries")
+        self.assertEqual(self.state()["tasks"]["a"]["status"], "done")
+
+    def test_a_task_gives_up_after_repeated_overload(self):
+        plan = self.write_plan([{"id": "a", "prompt": "x"}, {"id": "b", "prompt": "y", "depends_on": ["a"]}])
+        self.run_cli("run", plan, timeout=90, env={"FAKE_OVERLOAD_FIRST": "99", "MULTICLAUDE_RETRY_DELAY": "0"})
+        tasks = self.state()["tasks"]
+        self.assertEqual((tasks["a"]["status"], tasks["b"]["status"]), ("failed", "skipped"))
+        self.assertEqual(len(self.calls()), 5)
 
     # ------------------------------------------------------------------ partial results
 
