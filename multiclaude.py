@@ -10,6 +10,7 @@ Commands:
   multiclaude status [run_dir]     print the run report
   multiclaude watch [run_dir]      follow a run until it ends
   multiclaude accounts             list discovered accounts
+  multiclaude doctor [--probe]     check the setup: CLI, accounts, logins
 
 Plan format (JSON):
 {
@@ -33,11 +34,13 @@ import fcntl
 import glob
 import json
 import os
+import platform
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -730,6 +733,65 @@ def report(run: Run) -> str:
 
 # ---------------------------------------------------------------- cli
 
+def probe_account(account: dict, timeout: int = 120) -> tuple:
+    """Send one tiny message as this account. Returns (kind, detail) like a worker call: ok, limit, auth, ..."""
+    cmd = [CLAUDE_BIN, "-p", "--model", "haiku", "--output-format", "json", "--no-session-persistence",
+           "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "project,local",
+           "--disable-slash-commands"]
+    scratch = Path(tempfile.gettempdir()) / "multiclaude-probe"  # one fixed folder: one project entry, not one per probe
+    scratch.mkdir(exist_ok=True)
+    data = run_claude(cmd, "Reply with the single word OK.", str(scratch), claude_env(account), timeout)
+    return ("ok" if not data.get("is_error") else classify(data)), error_text(data)
+
+
+def doctor(probe: bool) -> int:
+    """Check the setup before a real run. Returns 1 if something that would stop a run is wrong."""
+    problems = 0
+
+    def show(ok: bool, label: str, detail: str = "", fatal: bool = True, indent: str = "") -> None:
+        nonlocal problems
+        problems += (not ok) and fatal
+        print(f"{indent}{'✓' if ok else '✗' if fatal else '!'} {label}" + (f": {detail}" if detail else ""))
+
+    py_ok = sys.version_info >= (3, 10)
+    show(py_ok, "Python", platform.python_version() + ("" if py_ok else " (3.10 or newer is needed)"))
+    cli = shutil.which(CLAUDE_BIN)
+    if not cli:
+        show(False, "Claude Code CLI", f"'{CLAUDE_BIN}' not found on PATH (set MULTICLAUDE_CLAUDE_BIN)")
+    else:
+        try:
+            v = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=30)
+            text = (v.stdout or v.stderr).strip()
+            show(v.returncode == 0, "Claude Code CLI", text.splitlines()[0] if text else f"exit status {v.returncode}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            show(False, "Claude Code CLI", f"cannot run {cli}: {e}")
+    show(bool(shutil.which("git")), "git", "used for the change summary in reports", fatal=False)
+    show(os.access(Path.cwd(), os.W_OK), "Working folder is writable", str(Path.cwd()))
+    try:
+        accounts = discover_accounts()
+    except SystemExit as e:
+        show(False, "Accounts", str(e))
+        accounts = []
+    else:
+        show(True, "Accounts", f"{len(accounts)} found")
+    for a in accounts:
+        creds = (Path(a["dir"]) / ".credentials.json").exists()
+        show(os.access(a["dir"], os.W_OK), a["email"], a["dir"], indent="  ")
+        if not probe:
+            note = "no .credentials.json (normal on macOS: the Keychain holds it). `doctor --probe` tests it for real"
+            show(creds, "stored login", "found" if creds else note, fatal=False, indent="    ")
+            continue
+        kind, detail = probe_account(a)
+        meaning = {"ok": "logged in and answering",
+                   "auth": f"not logged in ({detail[:80]}); {login_hint(a)}",
+                   "limit": f"logged in, but its usage limit is reached ({detail[:80]})",
+                   "transient": f"the API is overloaded or unavailable right now ({detail[:80]})"}
+        show(kind == "ok", "login", meaning.get(kind, f"the test message failed ({detail[:100]})"),
+             fatal=kind not in ("limit", "transient"), indent="    ")
+    print("\nEverything a run needs is in place." if not problems else f"\n{problems} problem(s) to fix first.")
+    return 1 if problems else 0
+
+
 TERMINAL = ("done", "partial", "failed", "skipped")
 
 
@@ -838,6 +900,8 @@ def main() -> None:
         p.add_argument("--max-budget-usd", type=float, help="spending limit per worker call, for tasks without "
                        "their own max_budget_usd (env: MULTICLAUDE_MAX_BUDGET_USD)")
     sub.add_parser("status").add_argument("target", nargs="?")
+    d = sub.add_parser("doctor", help="check the setup: CLI, accounts, logins")
+    d.add_argument("--probe", action="store_true", help="send one tiny haiku message per account to test its login")
     w = sub.add_parser("watch", help="follow a run until it ends")
     w.add_argument("target", nargs="?", help="run directory (default: the latest run)")
     w.add_argument("--interval", type=float, default=2.0, help="seconds between checks")
@@ -864,6 +928,8 @@ def main() -> None:
     elif args.cmd == "resume":
         require_claude_cli()
         execute_run(Run(Path(args.target) if args.target else latest_run(cwd)), args)
+    elif args.cmd == "doctor":
+        sys.exit(doctor(args.probe))
     elif args.cmd == "watch":
         if args.interval <= 0:
             ap.error("--interval must be greater than 0")

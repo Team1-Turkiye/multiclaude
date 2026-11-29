@@ -614,6 +614,33 @@ class MulticlaudeTest(unittest.TestCase):
         self.assertIn("No multiclaude process is running this run", rest)
         self.assertEqual(watcher.returncode, 0)
 
+    def test_doctor_passes_on_a_healthy_setup_without_spending_anything(self):
+        out = self.run_cli("doctor").stdout
+        self.assertIn("✓ Claude Code CLI: 0.0.0-fake", out)
+        self.assertIn("✓ Accounts: 3 found", out)
+        self.assertIn("Everything a run needs is in place", out)
+        self.assertEqual(self.calls(), [], "without --probe no message is sent")
+
+    def test_doctor_probe_tests_every_login_for_real(self):
+        p = self.run_cli("doctor", "--probe", check=False, timeout=60,
+                         env={"FAKE_AUTH_FAIL_ACCOUNTS": self.accounts[1], "FAKE_LIMITED_ACCOUNTS": self.accounts[2]})
+        self.assertEqual(p.returncode, 1, p.stdout)
+        lines = p.stdout.splitlines()
+        self.assertTrue(any("✓ login: logged in and answering" in l for l in lines))
+        self.assertTrue(any("✗ login: not logged in" in l and "/login" in l for l in lines))
+        self.assertTrue(any("! login: logged in, but its usage limit is reached" in l for l in lines))
+        self.assertIn("1 problem(s) to fix first", p.stdout)
+        self.assertEqual(sorted(c["event"] for c in self.calls()), ["probe", "probe-auth", "probe-limit"])
+
+    def test_doctor_reports_a_missing_cli_and_missing_accounts(self):
+        env, _ = self.make_home()
+        env["MULTICLAUDE_CLAUDE_BIN"] = str(self.tmp / "no-such-claude")
+        p = self.run_cli("doctor", env=env, check=False, timeout=30)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("✗ Claude Code CLI", p.stdout)
+        self.assertIn("✗ Accounts: No logged-in accounts found", p.stdout)
+        self.assertIn("2 problem(s) to fix first", p.stdout)
+
     def test_version_is_reported(self):
         self.assertRegex(self.run_cli("--version").stdout, r"^multiclaude \d+\.\d+\.\d+")
 
