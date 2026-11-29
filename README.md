@@ -121,10 +121,10 @@ git clone https://github.com/Team1-Turkiye/multiclaude.git
 cd multiclaude && ./install.sh
 
 # 3. Check
-multiclaude accounts
+multiclaude doctor            # CLI, accounts, logins (add --probe to test each login for real)
 ```
 
-`install.sh` links the CLI into `~/.local/bin` (change with `BIN_DIR=...`) and the skill into every config dir it finds. Accounts are found automatically as `~/.claude` and `~/.claude_*`. The default account is recognised by `~/.claude.json`, where the CLI stores its login when `CLAUDE_CONFIG_DIR` is not set; the others by `<dir>/.claude.json`. To choose accounts yourself, set `MULTICLAUDE_ACCOUNTS=~/.claude,~/work-claude`.
+`install.sh` links the CLI into `~/.local/bin` (change with `BIN_DIR=...`) and the skill into every config dir it finds. `pip install .` installs just the `multiclaude` command, without the skill. Accounts are found automatically as `~/.claude` and `~/.claude_*`. The default account is recognised by `~/.claude.json`, where the CLI stores its login when `CLAUDE_CONFIG_DIR` is not set; the others by `<dir>/.claude.json`. To choose accounts yourself, set `MULTICLAUDE_ACCOUNTS=~/.claude,~/work-claude`.
 
 ## Usage
 
@@ -141,8 +141,11 @@ The chat shows a short plan table, runs the engine in the background, verifies t
 ```bash
 multiclaude run plan.json        # run a plan (see examples/plan.json)
 multiclaude status [run_dir]     # report for the latest (or given) run
+multiclaude watch [run_dir]      # follow a run live until it ends
 multiclaude resume [run_dir]     # continue an unfinished run
 multiclaude accounts             # list discovered accounts
+multiclaude doctor [--probe]     # check the setup before a run
+multiclaude --version
 ```
 
 | Option / env | Default | Meaning |
@@ -187,7 +190,7 @@ multiclaude accounts             # list discovered accounts
 
 The plan is checked before anything runs: task ids must be unique, `depends_on` must name existing tasks and form no cycle, and `tier` and `effort` must be valid. A bad plan stops with a `Plan error:` message and starts no workers.
 
-Each run writes to `.multiclaude/<timestamp>-<name>/`: `plan.json`, `state.json` and `report.md`. The folder ignores itself in git.
+Each run writes to `.multiclaude/<timestamp>-<name>/`: `plan.json`, `state.json`, `report.md` and `logs/` (the full output of every worker call). The folder ignores itself in git.
 
 ## Safety
 

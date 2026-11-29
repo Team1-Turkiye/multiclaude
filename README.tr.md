@@ -106,7 +106,7 @@ git clone https://github.com/Team1-Turkiye/multiclaude.git
 cd multiclaude && ./install.sh
 
 # 3. Kontrol et
-multiclaude accounts
+multiclaude doctor            # CLI, hesaplar, girişler (her girişi gerçekten denemek için --probe ekle)
 ```
 
 `install.sh` CLI'yi `~/.local/bin` klasörüne (`BIN_DIR=...` ile değiştirilebilir), skill'i de bulduğu her config klasörüne bağlıyor. Hesaplar `~/.claude` ve `~/.claude_*` olarak otomatik bulunuyor. Varsayılan hesap `~/.claude.json` ile tanınıyor (`CLAUDE_CONFIG_DIR` verilmediğinde CLI girişi buraya yazıyor), diğerleri `<klasör>/.claude.json` ile. Kendin seçmek istersen `MULTICLAUDE_ACCOUNTS=~/.claude,~/is-claude` kullan.
@@ -126,8 +126,11 @@ Sohbet kısa bir plan tablosu gösteriyor, motoru arka planda çalıştırıyor,
 ```bash
 multiclaude run plan.json        # bir planı çalıştır (bkz. examples/plan.json)
 multiclaude status [run_dir]     # son (veya verilen) çalışmanın raporu
+multiclaude watch [run_dir]      # çalışmayı bitene kadar canlı izle
 multiclaude resume [run_dir]     # yarım kalan çalışmayı devam ettir
 multiclaude accounts             # bulunan hesaplar
+multiclaude doctor [--probe]     # çalıştırmadan önce kurulumu kontrol et
+multiclaude --version
 ```
 
 Plan, çalışmadan önce kontrol ediliyor: görev id'leri benzersiz olmalı, `depends_on` var olan görevleri göstermeli ve döngü oluşturmamalı, `tier` ile `effort` geçerli olmalı. Hatalı plan `Plan error:` mesajıyla durur ve hiçbir worker başlatmaz.
