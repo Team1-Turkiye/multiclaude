@@ -85,6 +85,10 @@ def discover_accounts() -> list[dict]:
     accounts = []
     for d in dirs:
         cfg = Path(d) / ".claude.json"
+        implicit = False
+        if not cfg.exists() and os.path.realpath(d) == os.path.realpath(os.path.expanduser("~/.claude")):
+            # Without CLAUDE_CONFIG_DIR the CLI keeps its global config in ~/.claude.json, not ~/.claude/.claude.json.
+            cfg, implicit = Path(os.path.expanduser("~/.claude.json")), True
         if not Path(d).is_dir() or not cfg.exists():
             continue
         try:
@@ -92,7 +96,8 @@ def discover_accounts() -> list[dict]:
         except Exception:
             email = None
         if email:
-            accounts.append({"dir": d, "email": email, "running": 0, "started": 0, "limited_until": 0})
+            accounts.append({"dir": d, "email": email, "implicit_config": implicit,
+                             "running": 0, "started": 0, "limited_until": 0})
     if not accounts:
         sys.exit("No logged-in accounts found (~/.claude, ~/.claude_* or MULTICLAUDE_ACCOUNTS).")
     return accounts
@@ -122,6 +127,68 @@ def migrate_session(sid: str, src_dir: str, dst_dir: str, cwd: str) -> bool:
 
 # ---------------------------------------------------------------- run state
 
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def validate_plan(plan) -> None:
+    """Exit with a clear `Plan error:` before anything runs, instead of crashing or hanging halfway through."""
+    def bad(msg: str):
+        sys.exit(f"Plan error: {msg}")
+
+    def str_list(value) -> bool:
+        return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+    if not isinstance(plan, dict):
+        bad("the plan must be a JSON object")
+    for key in ("name", "context"):
+        if key in plan and not isinstance(plan[key], str):
+            bad(f"'{key}' must be a string")
+    tasks = plan.get("tasks")
+    if not isinstance(tasks, list) or not tasks:
+        bad("'tasks' must be a non-empty list")
+    for n, t in enumerate(tasks, 1):
+        if not isinstance(t, dict):
+            bad(f"task #{n} must be an object")
+        if not isinstance(t.get("id"), str) or not t["id"]:
+            bad(f"task #{n} needs a non-empty string 'id'")
+    ids = [t["id"] for t in tasks]
+    for tid in ids:
+        if ids.count(tid) > 1:
+            bad(f"duplicate task id '{tid}'")
+    for t in tasks:
+        tid = t["id"]
+        if not isinstance(t.get("prompt"), str) or not t["prompt"].strip():
+            bad(f"{tid}: 'prompt' must be a non-empty string")
+        tier = t.get("tier", "sonnet")
+        if not isinstance(tier, str) or tier not in MODELS:
+            bad(f"{tid} invalid tier {tier!r} (use {', '.join(MODELS)})")
+        if t.get("effort") not in (None, *EFFORTS):
+            bad(f"{tid} invalid effort {t['effort']!r} (use {', '.join(EFFORTS)})")
+        if not str_list(t.get("depends_on", [])):
+            bad(f"{tid}: 'depends_on' must be a list of task ids")
+        if t.get("files") is not None and not str_list(t["files"]):
+            bad(f"{tid}: 'files' must be a list of paths")
+        for d in t.get("depends_on", []):
+            if d not in ids:
+                bad(f"{tid} -> unknown dependency {d}")
+    # A dependency cycle (or a task depending on itself) would never become ready and the run would wait forever.
+    deps = {t["id"]: t.get("depends_on", []) for t in tasks}
+    left = set(deps)
+    peeled = True
+    while peeled:  # drop tasks whose dependencies are all dropped; what stays is in, or behind, a cycle
+        peeled = False
+        for tid in sorted(left):
+            if all(d not in left for d in deps[tid]):
+                left.discard(tid)
+                peeled = True
+    if left:
+        path, cur = [], min(left)
+        while cur not in path:  # every task left depends on another one that is left, so this walk must repeat
+            path.append(cur)
+            cur = next(d for d in deps[cur] if d in left)
+        bad("dependency cycle: " + " -> ".join(path[path.index(cur):] + [cur]))
+
+
 class Run:
     def __init__(self, run_dir: Path):
         self.dir = run_dir
@@ -131,15 +198,7 @@ class Run:
 
     @classmethod
     def create(cls, plan: dict, cwd: Path) -> "Run":
-        ids = [t["id"] for t in plan["tasks"]]
-        if len(ids) != len(set(ids)):
-            sys.exit("Plan error: duplicate task id")
-        for t in plan["tasks"]:
-            for d in t.get("depends_on", []):
-                if d not in ids:
-                    sys.exit(f"Plan error: {t['id']} -> unknown dependency {d}")
-            if t.get("tier", "sonnet") not in MODELS:
-                sys.exit(f"Plan error: {t['id']} invalid tier {t.get('tier')}")
+        validate_plan(plan)
         base = cwd / ".multiclaude"
         base.mkdir(exist_ok=True)
         (base / ".gitignore").write_text("*\n")
@@ -204,10 +263,13 @@ def call_claude(account: dict, t: dict, prompt: str, cwd: str, resume_sid: str |
         cmd += ["--effort", t["effort"]]
     if resume_sid:
         cmd += ["--resume", resume_sid]
-    env = {**os.environ, "CLAUDE_CONFIG_DIR": account["dir"], "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
-           "PYTHONDONTWRITEBYTECODE": "1"}
+    env = {**os.environ, "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "PYTHONDONTWRITEBYTECODE": "1"}
     for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
         env.pop(k, None)
+    if account.get("implicit_config"):
+        env.pop("CLAUDE_CONFIG_DIR", None)  # default account: use the CLI's own defaults, like a plain `claude`
+    else:
+        env["CLAUDE_CONFIG_DIR"] = account["dir"]
     try:
         p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=cwd, env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -256,6 +318,24 @@ class Scheduler:
         return out
 
     def execute(self, t: dict, account: dict) -> None:
+        """Run one task on one account. No exception may escape: a dead worker thread would leave the task
+        'running' for good and the scheduler loop would wait for it forever."""
+        try:
+            self._execute(t, account)
+        except Exception as e:
+            msg = f"engine error: {type(e).__name__}: {e}"
+            with lock:
+                t["attempts"].append({"account": account["email"], "seconds": 0, "error": msg[:300]})
+                t["status"] = "failed"
+                t["report"] = {"status": "failed", "summary": msg[:500], "files_changed": [],
+                               "verification": "", "notes": ""}
+                self.run.save()
+            log(f"✗ {t['id']} crashed: {msg}")
+        finally:
+            with lock:
+                account["running"] -= 1
+
+    def _execute(self, t: dict, account: dict) -> None:
         run = self.run
         resume_sid = t.get("session_id")
         if resume_sid and t.get("account") and t["account"] != account["dir"]:
@@ -273,7 +353,6 @@ class Scheduler:
         data = call_claude(account, t, prompt, run.cwd, resume_sid, self.timeout)
         dt = time.time() - t0
         with lock:
-            account["running"] -= 1
             t["seconds"] += dt
             t["cost"] += data.get("total_cost_usd") or 0.0
             if data.get("session_id"):
@@ -384,6 +463,21 @@ def report(run: Run) -> str:
 
 # ---------------------------------------------------------------- cli
 
+def require_claude_cli() -> None:
+    if not shutil.which(CLAUDE_BIN):
+        sys.exit(f"Cannot find the Claude Code CLI ('{CLAUDE_BIN}'). Install it, put it on PATH, "
+                 "or set MULTICLAUDE_CLAUDE_BIN.")
+
+
+def load_plan(path: str):
+    try:
+        return json.loads(Path(path).read_text())
+    except OSError as e:
+        sys.exit(f"Plan error: cannot read {path}: {e.strerror or e}")
+    except ValueError as e:
+        sys.exit(f"Plan error: {path} is not valid JSON: {e}")
+
+
 def latest_run(cwd: Path) -> Path:
     runs = sorted(p for p in (cwd / ".multiclaude").glob("2*") if (p / "state.json").exists())
     if not runs:
@@ -419,6 +513,8 @@ def main() -> None:
     sub.add_parser("accounts")
     args = ap.parse_args()
     cwd = Path.cwd()
+    if args.cmd in ("run", "resume") and (args.parallel < 1 or args.timeout < 1):
+        ap.error("--parallel and --timeout must be at least 1")
 
     if args.cmd == "accounts":
         for a in discover_accounts():
@@ -426,8 +522,11 @@ def main() -> None:
     elif args.cmd == "run":
         if not args.target:
             ap.error("plan.json required")
-        execute_run(Run.create(json.loads(Path(args.target).read_text()), cwd), args)
+        plan = load_plan(args.target)
+        require_claude_cli()
+        execute_run(Run.create(plan, cwd), args)
     elif args.cmd == "resume":
+        require_claude_cli()
         execute_run(Run(Path(args.target) if args.target else latest_run(cwd)), args)
     elif args.cmd == "status":
         print(report(Run(Path(args.target) if args.target else latest_run(cwd))))
