@@ -44,6 +44,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+__version__ = "0.1.0"
+STATE_SCHEMA = 1  # bump when state.json changes in a way an older multiclaude cannot read
+
 CLAUDE_BIN = os.environ.get("MULTICLAUDE_CLAUDE_BIN", "claude")
 MODELS = {"opus": "opus", "sonnet": "sonnet", "haiku": "haiku"}
 LIMIT_RE = re.compile(r"usage limit|rate limit|limit reached|hit your limit|quota|"
@@ -321,6 +324,9 @@ class Run:
         self.dir = run_dir
         self.state_path = run_dir / "state.json"
         self.state = json.loads(self.state_path.read_text())
+        if self.state.get("schema", 1) > STATE_SCHEMA:
+            sys.exit(f"{run_dir} was written by a newer multiclaude (state schema {self.state['schema']}). "
+                     "Update multiclaude to use it.")
         self.cwd = self.state["cwd"]
 
     @classmethod
@@ -334,7 +340,8 @@ class Run:
         run_dir.mkdir()
         git_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True)
         state = {
-            "name": plan.get("name", "run"), "context": plan.get("context", ""), "cwd": str(cwd),
+            "schema": STATE_SCHEMA, "name": plan.get("name", "run"), "context": plan.get("context", ""),
+            "cwd": str(cwd),
             "created": datetime.now().isoformat(timespec="seconds"),
             "git_base": git_head.stdout.strip() if git_head.returncode == 0 else None,
             "tasks": {t["id"]: {**t, "tier": t.get("tier", "sonnet"), "depends_on": t.get("depends_on", []),
@@ -358,6 +365,18 @@ class Run:
 
 
 # ---------------------------------------------------------------- worker
+
+def save_worker_log(run: Run, t: dict, attempt: int, account: dict, seconds: float, kind: str, data: dict) -> None:
+    """Keep the worker's whole output: state.json only holds the first 300 characters of an error."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", t["id"])
+    try:
+        (run.dir / "logs").mkdir(exist_ok=True)
+        (run.dir / "logs" / f"{name}-{attempt}.json").write_text(json.dumps(
+            {"task": t["id"], "attempt": attempt, "account": account["email"], "seconds": round(seconds, 1),
+             "kind": kind, "output": data}, indent=2, ensure_ascii=False))
+    except OSError:
+        pass  # a missing log must never fail a task
+
 
 def build_prompt(run: Run, t: dict) -> str:
     parts = []
@@ -393,6 +412,10 @@ def call_claude(account: dict, t: dict, prompt: str, cwd: str, sid: str, resume:
     cmd += ["--disallowedTools", DENIED_TOOLS]  # the rule "never rewrite the shared tree", enforced and not only asked
     if t.get("max_budget_usd"):
         cmd += ["--max-budget-usd", str(t["max_budget_usd"])]
+    return run_claude(cmd, prompt, cwd, claude_env(account), timeout)
+
+
+def claude_env(account: dict) -> dict:
     env = {**os.environ, "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "PYTHONDONTWRITEBYTECODE": "1"}
     for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
         env.pop(k, None)
@@ -400,6 +423,11 @@ def call_claude(account: dict, t: dict, prompt: str, cwd: str, sid: str, resume:
         env.pop("CLAUDE_CONFIG_DIR", None)  # default account: use the CLI's own defaults, like a plain `claude`
     else:
         env["CLAUDE_CONFIG_DIR"] = account["dir"]
+    return env
+
+
+def run_claude(cmd: list, prompt: str, cwd: str, env: dict, timeout: int) -> dict:
+    """Run the CLI once and return its JSON result, or an `is_error` dict when it printed none."""
     # Own session, so a timeout (or Ctrl-C on the engine) can stop the worker and every process it started.
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, cwd=cwd, env=env, start_new_session=True)
@@ -563,6 +591,7 @@ class Scheduler:
             kind, text = classify(data), error_text(data)
             t["attempts"].append({"account": account["email"], "seconds": round(dt), "kind": kind,
                                   "error": text[:300] if data.get("is_error") else None})
+            save_worker_log(run, t, len(t["attempts"]), account, dt, kind, data)
 
             def give_up(why: str) -> None:
                 t["status"] = "failed"
@@ -748,6 +777,7 @@ def execute_run(run: Run, args) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"multiclaude {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("run", "resume"):
         p = sub.add_parser(name)

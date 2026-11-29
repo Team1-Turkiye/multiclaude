@@ -556,6 +556,42 @@ class MulticlaudeTest(unittest.TestCase):
         self.assertTrue(engine.migrate_session("abc", str(src), str(dst), str(self.project)))
         self.assertTrue((dst / "projects" / "some-other-slug" / "abc.jsonl").exists())
 
+    # ------------------------------------------------------------------ what a run leaves behind
+
+    def run_dir(self):
+        return sorted((self.project / ".multiclaude").glob("2*"))[-1]
+
+    def test_every_worker_call_keeps_its_full_output(self):
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}, {"id": "b", "prompt": "y"}]), fail=["b"])
+        logs = sorted((self.run_dir() / "logs").glob("*.json"))
+        self.assertEqual([f.name for f in logs], ["a-1.json", "b-1.json", "b-2.json"])
+        a, b = json.loads(logs[0].read_text()), json.loads(logs[1].read_text())
+        self.assertEqual((a["task"], a["attempt"], a["kind"]), ("a", 1, "ok"))
+        self.assertEqual(a["output"]["structured_output"]["status"], "done")
+        self.assertEqual((b["kind"], b["output"]["result"]), ("error", "Tool crashed"))
+
+    def test_a_task_id_cannot_make_a_log_leave_the_logs_folder(self):
+        self.run_cli("run", self.write_plan([{"id": "../evil", "prompt": "x"}]))
+        self.assertEqual([f.name for f in (self.run_dir() / "logs").glob("*")], [".._evil-1.json"])
+        self.assertFalse((self.run_dir() / "evil-1.json").exists())
+
+    def test_version_is_reported(self):
+        self.assertRegex(self.run_cli("--version").stdout, r"^multiclaude \d+\.\d+\.\d+")
+
+    def test_state_files_carry_a_schema_version_and_newer_ones_are_refused(self):
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]))
+        path = self.run_dir() / "state.json"
+        state = json.loads(path.read_text())
+        self.assertEqual(state["schema"], 1)
+        del state["schema"]  # a run written before the version existed
+        path.write_text(json.dumps(state))
+        self.assertIn("multiclaude report", self.run_cli("status").stdout)
+        state["schema"] = 99
+        path.write_text(json.dumps(state))
+        p = self.run_cli("status", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("newer multiclaude", p.stderr)
+
     # ------------------------------------------------------------------ the default account (~/.claude)
 
     def make_home(self, *, home_json=False, dir_json=False, second=False):
