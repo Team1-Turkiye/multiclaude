@@ -95,7 +95,7 @@ class MulticlaudeTest(unittest.TestCase):
         return str(path)
 
     def calls(self):
-        return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
     def state(self):
         runs = sorted((self.project / ".multiclaude").glob("2*"))
@@ -325,9 +325,13 @@ class MulticlaudeTest(unittest.TestCase):
                 self.run_cli("run", self.write_plan(tasks, name=name.replace(" ", "-")))
         self.assertTrue(all(t["status"] == "done" for t in self.state()["tasks"].values()))
 
-    def test_the_example_plan_is_valid(self):
-        plan = json.loads((ROOT / "examples" / "plan.json").read_text())
-        load_engine().validate_plan(plan)
+    def test_every_example_plan_is_valid(self):
+        engine = load_engine()
+        examples = sorted((ROOT / "examples").glob("*.json"))
+        self.assertTrue(examples)
+        for path in examples:
+            with self.subTest(path.name):
+                engine.validate_plan(json.loads(path.read_text()))
 
     def test_a_worker_that_changed_files_outside_its_scope_is_flagged(self):
         plan = self.write_plan([
@@ -626,9 +630,9 @@ class MulticlaudeTest(unittest.TestCase):
                          env={"FAKE_AUTH_FAIL_ACCOUNTS": self.accounts[1], "FAKE_LIMITED_ACCOUNTS": self.accounts[2]})
         self.assertEqual(p.returncode, 1, p.stdout)
         lines = p.stdout.splitlines()
-        self.assertTrue(any("✓ login: logged in and answering" in l for l in lines))
-        self.assertTrue(any("✗ login: not logged in" in l and "/login" in l for l in lines))
-        self.assertTrue(any("! login: logged in, but its usage limit is reached" in l for l in lines))
+        self.assertTrue(any("✓ login: logged in and answering" in line for line in lines))
+        self.assertTrue(any("✗ login: not logged in" in line and "/login" in line for line in lines))
+        self.assertTrue(any("! login: logged in, but its usage limit is reached" in line for line in lines))
         self.assertIn("1 problem(s) to fix first", p.stdout)
         self.assertEqual(sorted(c["event"] for c in self.calls()), ["probe", "probe-auth", "probe-limit"])
 
