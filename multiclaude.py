@@ -277,7 +277,8 @@ def build_prompt(run: Run, t: dict) -> str:
         parts.append("# Already completed by teammates (you can build on this)")
         for d in deps:
             r = d.get("report") or {}
-            parts.append(f"- [{d['id']}] {r.get('summary', '')} Files: {', '.join(r.get('files_changed', []))}"
+            flag = " (PARTIAL: not fully finished, check its notes)" if d["status"] == "partial" else ""
+            parts.append(f"- [{d['id']}]{flag} {r.get('summary', '')} Files: {', '.join(r.get('files_changed', []))}"
                          + (f" Notes: {r['notes']}" if r.get("notes") else ""))
     return "\n".join(parts)
 
@@ -354,7 +355,7 @@ class Scheduler:
                 t["report"] = {"summary": "A task it depends on failed."}
                 self.run.save()
                 log(f"⤼ {t['id']} skipped (dependency failed)")
-            elif all(s == "done" for s in dep_status):
+            elif all(s in ("done", "partial") for s in dep_status):
                 out.append(t)
         # start opus/critical work first (usually takes longer)
         out.sort(key=lambda t: t["tier"] != "opus")
@@ -428,8 +429,9 @@ class Scheduler:
             else:
                 rep = data["structured_output"]
                 t["report"] = rep
-                t["status"] = "done" if rep.get("status") != "failed" else "failed"
-                log(f"{'✓' if t['status'] == 'done' else '✗'} {t['id']} {rep.get('status')} ({t['seconds']:.0f}s)")
+                t["status"] = {"failed": "failed", "partial": "partial"}.get(rep.get("status"), "done")
+                mark = {"done": "✓", "partial": "◐", "failed": "✗"}[t["status"]]
+                log(f"{mark} {t['id']} {rep.get('status')} ({t['seconds']:.0f}s)")
             run.save()
 
     def loop(self) -> None:
@@ -507,6 +509,9 @@ def report(run: Run) -> str:
         lines += ["## Git changes", "```", stat or "(no tracked changes)", "```"]
         if untracked:
             lines.append(f"New files ({len(untracked)}): " + ", ".join(untracked[:40]))
+    partial = [t["id"] for t in ts if t["status"] == "partial"]
+    if partial:
+        lines += ["", f"⚠ Partial: {', '.join(partial)}. The work is incomplete, read their notes before relying on it."]
     unfinished = [t["id"] for t in ts if t["status"] in ("pending", "running")]
     if unfinished:
         lines += ["", f"⚠ Unfinished: {', '.join(unfinished)} → `multiclaude resume {run.dir}`"]

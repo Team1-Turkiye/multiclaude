@@ -292,6 +292,19 @@ class MulticlaudeTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: not any(pid_alive(p) for p in pids), 10), "a worker process survived")
         self.assertIn(self.state()["tasks"]["a"]["status"], ("pending", "running"))
 
+    # ------------------------------------------------------------------ partial results
+
+    def test_a_partial_result_is_shown_as_partial_and_passed_on_to_dependents(self):
+        plan = self.write_plan([{"id": "a", "prompt": "x"}, {"id": "b", "prompt": "y", "depends_on": ["a"]}])
+        out = self.run_cli("run", plan, env={"FAKE_PARTIAL_TASKS": "a"}).stdout
+        tasks = self.state()["tasks"]
+        self.assertEqual((tasks["a"]["status"], tasks["b"]["status"]), ("partial", "done"))
+        self.assertIn("| partial |", out)
+        self.assertIn("Partial: a", out)
+        prompts = {json.loads(f.read_text().splitlines()[0])["task"]: json.loads(f.read_text().splitlines()[0])["prompt"]
+                   for f in self.tmp.glob("account*/projects/*/*.jsonl")}
+        self.assertIn("(PARTIAL", prompts["b"], "a dependent worker must be told its input is incomplete")
+
     # ------------------------------------------------------------------ sessions
 
     def test_a_worker_that_dies_without_output_is_resumed_in_the_same_session(self):
