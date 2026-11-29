@@ -27,12 +27,14 @@ override with MULTICLAUDE_ACCOUNTS=dir1,dir2,...
 from __future__ import annotations
 
 import argparse
+import atexit
 import fcntl
 import glob
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -69,10 +71,38 @@ REPORT_SCHEMA = {
 }
 
 lock = threading.RLock()
+CHILDREN: set = set()                   # running worker processes, stopped if the engine exits
+SHUTTING_DOWN = threading.Event()
 
 
 def log(msg: str) -> None:
     print(f"[{datetime.now():%H:%M:%S}] {msg}", file=sys.stderr, flush=True)
+
+
+def stop_groups(procs, grace: float = 3.0) -> None:
+    """Stop workers and everything they started. Each worker runs in its own process group."""
+    def kill(sig):
+        for p in procs:
+            try:
+                os.killpg(p.pid, sig)
+            except OSError:
+                pass  # the group is already gone
+    kill(signal.SIGTERM)
+    deadline = time.time() + grace
+    for p in procs:
+        try:
+            p.wait(max(deadline - time.time(), 0))
+        except subprocess.TimeoutExpired:
+            pass
+    kill(signal.SIGKILL)  # also reaches anything the worker left behind
+
+
+def stop_all_workers() -> None:
+    SHUTTING_DOWN.set()
+    stop_groups(list(CHILDREN), grace=2)
+
+
+atexit.register(stop_all_workers)
 
 
 # ---------------------------------------------------------------- accounts
@@ -270,14 +300,25 @@ def call_claude(account: dict, t: dict, prompt: str, cwd: str, resume_sid: str |
         env.pop("CLAUDE_CONFIG_DIR", None)  # default account: use the CLI's own defaults, like a plain `claude`
     else:
         env["CLAUDE_CONFIG_DIR"] = account["dir"]
+    # Own session, so a timeout (or Ctrl-C on the engine) can stop the worker and every process it started.
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, cwd=cwd, env=env, start_new_session=True)
+    CHILDREN.add(proc)
     try:
-        p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=cwd, env=env, timeout=timeout)
+        out, err = proc.communicate(prompt, timeout=timeout)
     except subprocess.TimeoutExpired:
+        stop_groups([proc])
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
         return {"is_error": True, "result": f"timeout ({timeout}s)", "_timeout": True}
+    finally:
+        CHILDREN.discard(proc)
     try:
-        return json.loads(p.stdout)
+        return json.loads(out)
     except json.JSONDecodeError:
-        return {"is_error": True, "result": (p.stdout + "\n" + p.stderr).strip()[-1500:]}
+        return {"is_error": True, "result": (out + "\n" + err).strip()[-1500:]}
 
 
 def is_limit(data: dict) -> bool:
@@ -352,6 +393,11 @@ class Scheduler:
         t0 = time.time()
         data = call_claude(account, t, prompt, run.cwd, resume_sid, self.timeout)
         dt = time.time() - t0
+        if SHUTTING_DOWN.is_set():  # the engine is exiting and stopped this worker: leave the task for `resume`
+            with lock:
+                t["status"] = "pending"
+                run.save()
+            return
         with lock:
             t["seconds"] += dt
             t["cost"] += data.get("total_cost_usd") or 0.0
@@ -494,7 +540,13 @@ def execute_run(run: Run, args) -> None:
     accounts = discover_accounts()
     log(f"{len(run.tasks)} tasks, {len(accounts)} accounts ({', '.join(a['email'] for a in accounts)}), "
         f"parallel={args.parallel} → {run.dir}")
-    Scheduler(run, accounts, args.parallel, args.timeout, not args.no_wait).loop()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # the exit handler then stops the workers
+    try:
+        Scheduler(run, accounts, args.parallel, args.timeout, not args.no_wait).loop()
+    except KeyboardInterrupt:
+        stop_all_workers()
+        print("\nInterrupted: workers stopped. Continue later with `multiclaude resume`.", file=sys.stderr)
+        sys.exit(130)
     rep = report(run)
     (run.dir / "report.md").write_text(rep + "\n")
     print(rep)

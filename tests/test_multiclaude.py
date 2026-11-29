@@ -7,9 +7,11 @@ import json
 import os
 import shutil
 import subprocess
+import signal
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,6 +19,26 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "multiclaude.py"
 FAKE = Path(__file__).resolve().parent / "fake_claude.py"
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(state) and not state.startswith("Z")  # a zombie is dead, it is only waiting to be reaped
+
+
+def wait_for(condition, seconds=30):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if condition():
+            return True
+        time.sleep(0.2)
+    return False
 
 
 def load_engine():
@@ -43,7 +65,7 @@ class MulticlaudeTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_cli(self, *args, limited=(), fail=(), check=True, env=None, timeout=120):
+    def cli_env(self, limited=(), fail=(), env=None):
         """`env` overrides the defaults below; a value of None removes the variable."""
         full = {**os.environ,
                 "MULTICLAUDE_CLAUDE_BIN": str(FAKE),
@@ -56,8 +78,11 @@ class MulticlaudeTest(unittest.TestCase):
                 full.pop(key, None)
             else:
                 full[key] = value
-        p = subprocess.run([sys.executable, str(ENGINE), *args], cwd=self.project, env=full,
-                           capture_output=True, text=True, timeout=timeout)
+        return full
+
+    def run_cli(self, *args, limited=(), fail=(), check=True, env=None, timeout=120):
+        p = subprocess.run([sys.executable, str(ENGINE), *args], cwd=self.project,
+                           env=self.cli_env(limited, fail, env), capture_output=True, text=True, timeout=timeout)
         if check and p.returncode != 0:
             self.fail(f"exit {p.returncode}\nstdout:\n{p.stdout}\nstderr:\n{p.stderr}")
         return p
@@ -234,6 +259,38 @@ class MulticlaudeTest(unittest.TestCase):
         self.assertIn("boom", run.tasks["a"]["report"]["summary"])
         self.assertEqual(run.tasks["b"]["status"], "skipped")
         self.assertEqual([a["running"] for a in accounts], [0, 0, 0])
+
+    # ------------------------------------------------------------------ stopping workers
+
+    def test_timeout_stops_the_worker_and_everything_it_started(self):
+        pidfile = self.tmp / "pids.txt"
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), "--timeout", "2",
+                     env={"FAKE_HANG_TASKS": "a", "FAKE_PIDFILE": str(pidfile)}, timeout=90)
+        pids = [int(x) for x in pidfile.read_text().split()]
+        self.assertEqual(len(pids), 4, "two attempts, each with a worker and the child it started")
+        self.assertTrue(wait_for(lambda: not any(pid_alive(p) for p in pids), 10), "a worker process survived")
+        self.assertEqual(self.state()["tasks"]["a"]["status"], "failed")
+
+    def test_ctrl_c_stops_the_workers_and_leaves_the_run_resumable(self):
+        pidfile = self.tmp / "pids.txt"
+        engine = subprocess.Popen([sys.executable, str(ENGINE), "run", self.write_plan([{"id": "a", "prompt": "x"}])],
+                                  cwd=self.project, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                  env=self.cli_env(env={"FAKE_HANG_TASKS": "a", "FAKE_PIDFILE": str(pidfile)}))
+        try:
+            self.assertTrue(wait_for(lambda: pidfile.exists() and len(pidfile.read_text().split()) == 2),
+                            "the worker never started")
+            pids = [int(x) for x in pidfile.read_text().split()]
+            engine.send_signal(signal.SIGINT)
+            engine.wait(timeout=30)
+        finally:
+            if engine.poll() is None:
+                engine.kill()
+        err = engine.stderr.read()
+        engine.stderr.close()
+        self.assertEqual(engine.returncode, 130, err)
+        self.assertIn("multiclaude resume", err)
+        self.assertTrue(wait_for(lambda: not any(pid_alive(p) for p in pids), 10), "a worker process survived")
+        self.assertIn(self.state()["tasks"]["a"]["status"], ("pending", "running"))
 
     # ------------------------------------------------------------------ the default account (~/.claude)
 
