@@ -118,7 +118,7 @@ cd multiclaude && ./install.sh
 multiclaude accounts
 ```
 
-`install.sh` links the CLI into `~/.local/bin` (change with `BIN_DIR=...`) and the skill into every config dir it finds. Accounts are found automatically as `~/.claude` and `~/.claude_*`. To choose them yourself, set `MULTICLAUDE_ACCOUNTS=~/.claude,~/work-claude`.
+`install.sh` links the CLI into `~/.local/bin` (change with `BIN_DIR=...`) and the skill into every config dir it finds. Accounts are found automatically as `~/.claude` and `~/.claude_*`. The default account is recognised by `~/.claude.json`, where the CLI stores its login when `CLAUDE_CONFIG_DIR` is not set; the others by `<dir>/.claude.json`. To choose accounts yourself, set `MULTICLAUDE_ACCOUNTS=~/.claude,~/work-claude`.
 
 ## Usage
 
@@ -175,6 +175,8 @@ multiclaude accounts             # list discovered accounts
 | `files` | | Paths/globs this task owns. Tasks that run at the same time must not overlap. |
 | `use_skills` | | `true` re-enables Claude Code skills for this worker (off by default) |
 | `title` | | Shown in reports |
+
+The plan is checked before anything runs: task ids must be unique, `depends_on` must name existing tasks and form no cycle, and `tier` and `effort` must be valid. A bad plan stops with a `Plan error:` message and starts no workers.
 
 Each run writes to `.multiclaude/<timestamp>-<name>/`: `plan.json`, `state.json` and `report.md`. The folder ignores itself in git.
 

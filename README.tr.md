@@ -105,7 +105,7 @@ cd multiclaude && ./install.sh
 multiclaude accounts
 ```
 
-`install.sh` CLI'yi `~/.local/bin` klasörüne (`BIN_DIR=...` ile değiştirilebilir), skill'i de bulduğu her config klasörüne bağlıyor. Hesaplar `~/.claude` ve `~/.claude_*` olarak otomatik bulunuyor. Kendin seçmek istersen `MULTICLAUDE_ACCOUNTS=~/.claude,~/is-claude` kullan.
+`install.sh` CLI'yi `~/.local/bin` klasörüne (`BIN_DIR=...` ile değiştirilebilir), skill'i de bulduğu her config klasörüne bağlıyor. Hesaplar `~/.claude` ve `~/.claude_*` olarak otomatik bulunuyor. Varsayılan hesap `~/.claude.json` ile tanınıyor (`CLAUDE_CONFIG_DIR` verilmediğinde CLI girişi buraya yazıyor), diğerleri `<klasör>/.claude.json` ile. Kendin seçmek istersen `MULTICLAUDE_ACCOUNTS=~/.claude,~/is-claude` kullan.
 
 ## Kullanım
 
@@ -125,6 +125,8 @@ multiclaude status [run_dir]     # son (veya verilen) çalışmanın raporu
 multiclaude resume [run_dir]     # yarım kalan çalışmayı devam ettir
 multiclaude accounts             # bulunan hesaplar
 ```
+
+Plan, çalışmadan önce kontrol ediliyor: görev id'leri benzersiz olmalı, `depends_on` var olan görevleri göstermeli ve döngü oluşturmamalı, `tier` ile `effort` geçerli olmalı. Hatalı plan `Plan error:` mesajıyla durur ve hiçbir worker başlatmaz.
 
 Seçenekler ve plan formatının tamamı için [İngilizce README](README.md#cli) dosyasına bak.
 

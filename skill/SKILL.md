@@ -49,6 +49,7 @@ cd <project-root> && multiclaude run .multiclaude/plan-<name>.json
 You'll be notified when it finishes; don't poll. If the user asks in the meantime, check progress from the background output file or with `multiclaude status`.
 
 Engine behavior:
+- The plan is validated before anything starts. If the engine exits with `Plan error: ...` (missing field, unknown dependency, dependency cycle), fix the plan file and run it again.
 - 4 parallel by default (`--parallel N`).
 - On a limit error, the task moves to another account and continues from the same point.
 - If every account is limited, it waits and retries every 15 minutes (`--no-wait` exits instead).

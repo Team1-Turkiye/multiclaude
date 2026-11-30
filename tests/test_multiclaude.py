@@ -2,18 +2,29 @@
 
 Run with:  python3 -m unittest discover -s tests -v
 """
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "multiclaude.py"
 FAKE = Path(__file__).resolve().parent / "fake_claude.py"
+
+
+def load_engine():
+    """Import multiclaude.py as a module, for tests that need to patch or call its internals."""
+    spec = importlib.util.spec_from_file_location("multiclaude_engine", ENGINE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class MulticlaudeTest(unittest.TestCase):
@@ -32,15 +43,21 @@ class MulticlaudeTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_cli(self, *args, limited=(), fail=(), check=True):
-        env = {**os.environ,
-               "MULTICLAUDE_CLAUDE_BIN": str(FAKE),
-               "MULTICLAUDE_ACCOUNTS": ",".join(self.accounts),
-               "FAKE_LOG": str(self.log),
-               "FAKE_LIMITED_ACCOUNTS": ",".join(limited),
-               "FAKE_FAIL_TASKS": ",".join(fail)}
-        p = subprocess.run([sys.executable, str(ENGINE), *args], cwd=self.project, env=env,
-                           capture_output=True, text=True, timeout=120)
+    def run_cli(self, *args, limited=(), fail=(), check=True, env=None, timeout=120):
+        """`env` overrides the defaults below; a value of None removes the variable."""
+        full = {**os.environ,
+                "MULTICLAUDE_CLAUDE_BIN": str(FAKE),
+                "MULTICLAUDE_ACCOUNTS": ",".join(self.accounts),
+                "FAKE_LOG": str(self.log),
+                "FAKE_LIMITED_ACCOUNTS": ",".join(limited),
+                "FAKE_FAIL_TASKS": ",".join(fail)}
+        for key, value in (env or {}).items():
+            if value is None:
+                full.pop(key, None)
+            else:
+                full[key] = value
+        p = subprocess.run([sys.executable, str(ENGINE), *args], cwd=self.project, env=full,
+                           capture_output=True, text=True, timeout=timeout)
         if check and p.returncode != 0:
             self.fail(f"exit {p.returncode}\nstdout:\n{p.stdout}\nstderr:\n{p.stderr}")
         return p
@@ -113,6 +130,161 @@ class MulticlaudeTest(unittest.TestCase):
             p = self.run_cli("run", self.write_plan(tasks), check=False)
             self.assertNotEqual(p.returncode, 0)
             self.assertIn("Plan error", p.stderr)
+
+    # ------------------------------------------------------------------ plan validation
+
+    def write_raw_plan(self, plan):
+        path = self.tmp / "plan.json"
+        path.write_text(plan if isinstance(plan, str) else json.dumps(plan))
+        return str(path)
+
+    def assert_plan_rejected(self, plan_path, *expected):
+        p = self.run_cli("run", plan_path, check=False, timeout=30)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Plan error", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        for text in expected:
+            self.assertIn(text, p.stderr)
+        self.assertFalse((self.project / ".multiclaude").exists(), "a rejected plan must not create a run")
+
+    def test_rejects_dependency_cycles_instead_of_hanging(self):
+        cases = {
+            "two tasks": ([{"id": "a", "depends_on": ["b"], "prompt": "x"},
+                           {"id": "b", "depends_on": ["a"], "prompt": "y"}], "a -> b -> a"),
+            "a task on itself": ([{"id": "a", "depends_on": ["a"], "prompt": "x"}], "a -> a"),
+            "a cycle with a task behind it": ([{"id": "ok", "prompt": "x"},
+                                               {"id": "a", "depends_on": ["b"], "prompt": "x"},
+                                               {"id": "b", "depends_on": ["c"], "prompt": "y"},
+                                               {"id": "c", "depends_on": ["b"], "prompt": "z"},
+                                               {"id": "d", "depends_on": ["a"], "prompt": "w"}], "b -> c -> b"),
+        }
+        for name, (tasks, cycle) in cases.items():
+            with self.subTest(name):
+                self.assert_plan_rejected(self.write_plan(tasks), f"dependency cycle: {cycle}")
+
+    def test_rejects_malformed_plans_with_a_clear_message(self):
+        ok = {"id": "a", "prompt": "x"}
+        cases = {
+            "plan is not an object": [ok],
+            "no tasks": {"name": "t"},
+            "empty tasks": {"tasks": []},
+            "tasks is not a list": {"tasks": {"a": ok}},
+            "task is not an object": {"tasks": ["a"]},
+            "missing id": {"tasks": [{"prompt": "x"}]},
+            "missing prompt": {"tasks": [{"id": "a"}]},
+            "blank prompt": {"tasks": [{"id": "a", "prompt": "  "}]},
+            "bad effort": {"tasks": [{**ok, "effort": "ultra"}]},
+            "tier is not a string": {"tasks": [{**ok, "tier": ["opus"]}]},
+            "depends_on is not a list": {"tasks": [{**ok, "depends_on": "b"}]},
+            "files is not a list": {"tasks": [{**ok, "files": "src/**"}]},
+            "context is not a string": {"context": ["x"], "tasks": [ok]},
+        }
+        for name, plan in cases.items():
+            with self.subTest(name):
+                self.assert_plan_rejected(self.write_raw_plan(plan))
+
+    def test_unreadable_plan_files_get_a_clear_message(self):
+        self.assert_plan_rejected(str(self.tmp / "missing.json"), "cannot read")
+        self.assert_plan_rejected(self.write_raw_plan("{not json"), "not valid JSON")
+
+    def test_every_documented_effort_level_is_accepted_and_passed_on(self):
+        levels = ("low", "medium", "high", "xhigh", "max")
+        self.run_cli("run", self.write_plan([{"id": f"t_{lvl}", "effort": lvl, "prompt": "x"} for lvl in levels]))
+        got = {c["task"]: c["effort"] for c in self.calls() if c["event"] == "done"}
+        self.assertEqual(got, {f"t_{lvl}": lvl for lvl in levels})
+
+    def test_rejects_non_positive_parallel(self):
+        p = self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), "--parallel", "0",
+                         check=False, timeout=30)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("at least 1", p.stderr)
+        self.assertFalse((self.project / ".multiclaude").exists())
+
+    # ------------------------------------------------------------------ crashes and a missing CLI
+
+    def test_missing_claude_cli_exits_before_starting_anything(self):
+        env = {"MULTICLAUDE_CLAUDE_BIN": str(self.tmp / "no-such-claude")}
+        for args in (("run", self.write_plan([{"id": "a", "prompt": "x"}])), ("resume",)):
+            with self.subTest(args[0]):
+                p = self.run_cli(*args, env=env, check=False, timeout=30)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("Cannot find the Claude Code CLI", p.stderr)
+                self.assertFalse((self.project / ".multiclaude").exists())
+
+    def test_engine_error_in_a_worker_fails_the_task_instead_of_hanging(self):
+        engine = load_engine()
+        plan = {"name": "crash", "context": "", "tasks": [
+            {"id": "a", "prompt": "x"},
+            {"id": "b", "prompt": "y", "depends_on": ["a"]},
+        ]}
+        run = engine.Run.create(plan, self.project)
+        accounts = [{"dir": d, "email": f"user{i}@example.com", "implicit_config": False,
+                     "running": 0, "started": 0, "limited_until": 0} for i, d in enumerate(self.accounts)]
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        scheduler = engine.Scheduler(run, accounts, parallel=2, timeout=5, wait=False)
+        with mock.patch.object(engine, "call_claude", boom):
+            thread = threading.Thread(target=scheduler.loop, daemon=True)
+            thread.start()
+            thread.join(30)
+        self.assertFalse(thread.is_alive(), "the scheduler hung after a worker thread crashed")
+        self.assertEqual(run.tasks["a"]["status"], "failed")
+        self.assertIn("boom", run.tasks["a"]["report"]["summary"])
+        self.assertEqual(run.tasks["b"]["status"], "skipped")
+        self.assertEqual([a["running"] for a in accounts], [0, 0, 0])
+
+    # ------------------------------------------------------------------ the default account (~/.claude)
+
+    def make_home(self, *, home_json=False, dir_json=False, second=False):
+        """A fake $HOME laid out like the real CLI does it. Returns (env overrides, home)."""
+        home = self.tmp / "home"
+        (home / ".claude").mkdir(parents=True)
+        login = json.dumps({"oauthAccount": {"emailAddress": "default@example.com"}})
+        if home_json:  # written by the CLI when CLAUDE_CONFIG_DIR is not set
+            (home / ".claude.json").write_text(login)
+        if dir_json:  # written by the CLI when CLAUDE_CONFIG_DIR=~/.claude is set
+            (home / ".claude" / ".claude.json").write_text(login)
+        if second:
+            (home / ".claude_2").mkdir()
+            (home / ".claude_2" / ".claude.json").write_text(
+                json.dumps({"oauthAccount": {"emailAddress": "second@example.com"}}))
+        return {"HOME": str(home), "MULTICLAUDE_ACCOUNTS": None, "CLAUDE_CONFIG_DIR": None}, home
+
+    def test_default_account_is_found_through_home_claude_json(self):
+        env, home = self.make_home(home_json=True)
+        out = self.run_cli("accounts", env=env).stdout
+        self.assertIn("default@example.com", out)
+        self.assertIn(str(home / ".claude"), out)
+        self.run_cli("run", self.write_plan([{"id": "solo", "prompt": "x"}]), env=env)
+        call = self.calls()[-1]
+        self.assertEqual(call["event"], "done")
+        self.assertEqual(call["account"], str(home / ".claude"))
+        self.assertFalse(call["config_dir_set"], "the default account must run with the CLI's own defaults")
+        self.assertTrue(list((home / ".claude" / "projects").glob("*/*.jsonl")))
+
+    def test_default_account_with_its_own_claude_json_still_gets_config_dir(self):
+        env, home = self.make_home(dir_json=True)
+        self.run_cli("run", self.write_plan([{"id": "solo", "prompt": "x"}]), env=env)
+        call = self.calls()[-1]
+        self.assertEqual(call["event"], "done")
+        self.assertTrue(call["config_dir_set"])
+
+    def test_limit_on_the_default_account_moves_the_session_to_another_account(self):
+        env, home = self.make_home(home_json=True, second=True)
+        self.run_cli("run", self.write_plan([{"id": "solo", "prompt": "x"}]), env=env,
+                     limited=[str(home / ".claude")])
+        calls = self.calls()
+        self.assertEqual((calls[0]["event"], calls[0]["account"]), ("limit", str(home / ".claude")))
+        self.assertEqual((calls[-1]["event"], calls[-1]["account"]), ("done", str(home / ".claude_2")))
+        self.assertIsNotNone(calls[-1]["resume"], "second attempt should resume the same session")
+
+    def test_no_login_anywhere_means_no_accounts(self):
+        env, _ = self.make_home()
+        p = self.run_cli("accounts", env=env, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("No logged-in accounts", p.stderr)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,8 @@ Reads the prompt from stdin, writes `<task-id>.txt` into the cwd, stores a fake
 session transcript under $CLAUDE_CONFIG_DIR/projects/<slug>/ and prints a
 `--output-format json` style result.
 
+Like the real CLI it uses ~/.claude when CLAUDE_CONFIG_DIR is not set.
+
 Behaviour is controlled by env vars:
   FAKE_LIMITED_ACCOUNTS  comma-separated config dirs that answer with a usage-limit error
   FAKE_FAIL_TASKS        comma-separated task ids that always fail with a non-limit error
@@ -18,11 +20,13 @@ import uuid
 from pathlib import Path
 
 args = sys.argv[1:]
-cfg = os.environ["CLAUDE_CONFIG_DIR"]
+cfg_env = os.environ.get("CLAUDE_CONFIG_DIR")
+cfg = cfg_env or os.path.join(os.path.expanduser("~"), ".claude")  # the real CLI defaults to ~/.claude
 cwd = os.getcwd()
 prompt = sys.stdin.read()
 resume = args[args.index("--resume") + 1] if "--resume" in args else None
 model = args[args.index("--model") + 1]
+effort = args[args.index("--effort") + 1] if "--effort" in args else None
 slug = re.sub(r"[^a-zA-Z0-9]", "-", os.path.realpath(cwd))
 proj = Path(cfg) / "projects" / slug
 
@@ -30,7 +34,8 @@ proj = Path(cfg) / "projects" / slug
 def log(event):
     if os.environ.get("FAKE_LOG"):
         with open(os.environ["FAKE_LOG"], "a") as f:
-            f.write(json.dumps({"account": cfg, "model": model, "resume": resume, **event}) + "\n")
+            f.write(json.dumps({"account": cfg, "model": model, "resume": resume, "effort": effort,
+                                "config_dir_set": bool(cfg_env), **event}) + "\n")
 
 
 if resume:
