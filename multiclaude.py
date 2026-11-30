@@ -40,7 +40,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -52,6 +51,7 @@ __version__ = "0.1.0"
 STATE_SCHEMA = 1  # bump when state.json changes in a way an older multiclaude cannot read
 
 CLAUDE_BIN = os.environ.get("MULTICLAUDE_CLAUDE_BIN", "claude")
+DEFAULT_BUDGET_USD = None  # --max-budget-usd: the cap for tasks without their own max_budget_usd
 MODELS = {"opus": "opus", "sonnet": "sonnet", "haiku": "haiku"}
 LIMIT_RE = re.compile(r"usage limit|rate limit|limit reached|hit your limit|quota|"
                       r"requires usage credits|out of (extra )?usage", re.I)
@@ -414,8 +414,9 @@ def call_claude(account: dict, t: dict, prompt: str, cwd: str, sid: str, resume:
         cmd += ["--effort", t["effort"]]
     cmd += ["--resume", sid] if resume else ["--session-id", sid]
     cmd += ["--disallowedTools", DENIED_TOOLS]  # the rule "never rewrite the shared tree", enforced and not only asked
-    if t.get("max_budget_usd"):
-        cmd += ["--max-budget-usd", str(t["max_budget_usd"])]
+    budget = t.get("max_budget_usd") or DEFAULT_BUDGET_USD
+    if budget:
+        cmd += ["--max-budget-usd", str(budget)]
     return run_claude(cmd, prompt, cwd, claude_env(account), timeout)
 
 
@@ -738,8 +739,10 @@ def probe_account(account: dict, timeout: int = 120) -> tuple:
     cmd = [CLAUDE_BIN, "-p", "--model", "haiku", "--output-format", "json", "--no-session-persistence",
            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "project,local",
            "--disable-slash-commands"]
-    scratch = Path(tempfile.gettempdir()) / "multiclaude-probe"  # one fixed folder: one project entry, not one per probe
-    scratch.mkdir(exist_ok=True)
+    # One fixed folder (one project entry, not one per probe) that only this user can write: a shared /tmp folder
+    # could hold someone else's .claude/settings.json hooks, which `--setting-sources project` would load.
+    scratch = Path.home() / ".cache" / "multiclaude" / "probe"
+    scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
     data = run_claude(cmd, "Reply with the single word OK.", str(scratch), claude_env(account), timeout)
     return ("ok" if not data.get("is_error") else classify(data)), error_text(data)
 
@@ -872,10 +875,11 @@ def execute_run(run: Run, args) -> None:
     accounts = discover_accounts()
     log(f"{len(run.tasks)} tasks, {len(accounts)} accounts ({', '.join(a['email'] for a in accounts)}), "
         f"parallel={args.parallel} → {run.dir}")
-    if args.max_budget_usd:
-        for t in run.tasks.values():
-            t.setdefault("max_budget_usd", args.max_budget_usd)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # the exit handler then stops the workers
+    global DEFAULT_BUDGET_USD
+    DEFAULT_BUDGET_USD = args.max_budget_usd  # not stored in state.json, so `resume --max-budget-usd` can change it
+    # Workers run in their own session, so the terminal's SIGHUP no longer reaches them: stop them ourselves.
+    for sig, code in ((signal.SIGTERM, 143), (signal.SIGHUP, 129), (signal.SIGQUIT, 131)):
+        signal.signal(sig, lambda *_, code=code: sys.exit(code))  # the exit handler then stops the workers
     try:
         Scheduler(run, accounts, args.parallel, args.timeout, not args.no_wait).loop()
     except KeyboardInterrupt:
@@ -912,7 +916,10 @@ def main() -> None:
         ap.error("--parallel and --timeout must be at least 1")
     if args.cmd in ("run", "resume"):
         if args.max_budget_usd is None and os.environ.get("MULTICLAUDE_MAX_BUDGET_USD"):
-            args.max_budget_usd = float(os.environ["MULTICLAUDE_MAX_BUDGET_USD"])
+            try:
+                args.max_budget_usd = float(os.environ["MULTICLAUDE_MAX_BUDGET_USD"])
+            except ValueError:
+                ap.error("MULTICLAUDE_MAX_BUDGET_USD must be a number")
         if args.max_budget_usd is not None and args.max_budget_usd <= 0:
             ap.error("--max-budget-usd must be greater than 0")
 
