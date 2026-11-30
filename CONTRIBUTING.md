@@ -20,6 +20,8 @@ MULTICLAUDE_E2E=1 python3 -m unittest discover -s tests -p 'test_real_cli.py' -v
 
 Run them when you change how the engine calls `claude` (flags, session handling, reading its JSON).
 
+CI also runs `ruff check .` (syntax errors, undefined names, unused imports and variables; the rules are in `pyproject.toml`). `pip install ruff` and run it before you push.
+
 To try your branch for real:
 
 ```bash
@@ -36,6 +38,7 @@ cd /some/scratch/repo && multiclaude run /path/to/multiclaude/examples/plan.json
 | `tests/` | End-to-end tests against the fake CLI, and opt-in tests against the real one (`test_real_cli.py`) |
 | `examples/` | Example plans |
 | `install.sh` | Links the CLI and skill |
+| `pyproject.toml` | Packaging (`pip install .`) and the lint rules |
 
 ## Design principles
 
@@ -56,19 +59,18 @@ Please keep these in mind. They are the reasons multiclaude is useful.
 
 ## Good first contributions
 
-- **Plan recipes.** Add well-tuned example plans under `examples/` (Next.js app, FastAPI service, Solana program, mobile app…).
-- **Smarter limit handling.** Parse the reset time from limit messages instead of a fixed cooldown.
-- **Live progress.** Add a `multiclaude watch` command or streaming progress (`--output-format stream-json`).
-- **Per-account preferences.** For example "use account X only for sonnet", or weights by plan size.
-- **Worktree mode.** Optionally isolate workers in git worktrees and have the lead merge them.
-- **Windows support.** `fcntl` is POSIX-only today.
-- **Translations** of the README and skill trigger phrases.
+Open ideas are tracked as issues. Comment on one before you start, so nobody works on the same thing.
 
-Look for issues labelled `good first issue` and `help wanted`.
+- **Plan recipes** (#8). Add well-tuned example plans under `examples/` (Next.js app, FastAPI service, Solana program, mobile app…). Every plan in `examples/` is checked by the test suite.
+- **Per-account preferences and model-specific limits** (#6). For example "use account X only for sonnet".
+- **Worktree mode** (#7). Optionally isolate workers in git worktrees and have the lead merge them.
+- **Windows support** (#5). `fcntl` and process groups are POSIX-only today.
+- **Streaming progress inside a task.** `multiclaude watch` shows state changes; live output from a worker (`--output-format stream-json`) is still open.
+- **Translations** of the README and skill trigger phrases.
 
 ## Reporting bugs
 
-Use the bug report template. Include `claude --version`, your OS, and the relevant log or `report.md` lines. **Remove account e-mails first.** Report security issues privately, as described in [SECURITY.md](SECURITY.md).
+Use the bug report template. Include `multiclaude --version`, the output of `multiclaude doctor`, your OS, and the relevant lines of `report.md` or of the worker log in `.multiclaude/<run>/logs/`. **Remove account e-mails first.** Report security issues privately, as described in [SECURITY.md](SECURITY.md).
 
 ## Code of conduct
 

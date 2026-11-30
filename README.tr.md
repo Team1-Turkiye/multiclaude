@@ -133,9 +133,49 @@ multiclaude doctor [--probe]     # çalıştırmadan önce kurulumu kontrol et
 multiclaude --version
 ```
 
+| Seçenek / ortam değişkeni | Varsayılan | Anlamı |
+|---|---|---|
+| `--parallel N` / `MULTICLAUDE_PARALLEL` | `4` | Aynı anda en çok kaç worker çalışsın |
+| `--max-budget-usd N` / `MULTICLAUDE_MAX_BUDGET_USD` | yok | Kendi `max_budget_usd` değeri olmayan görevler için worker çağrısı başına harcama sınırı |
+| `--timeout SANİYE` | `3600` | Görev denemesi başına |
+| `--no-wait` | kapalı | Tüm hesaplar limitteyken beklemek yerine çık |
+| `MULTICLAUDE_ACCOUNTS` | `~/.claude,~/.claude_*` | Kullanılacak config klasörleri |
+| `MULTICLAUDE_COOLDOWN` | `900` | Limit mesajında sıfırlanma saati yoksa, limite takılan hesabın yeniden denenmeden önce bekleyeceği saniye |
+| `MULTICLAUDE_RETRY_DELAY` | `30` | API aşırı yüklendiğinde görevin yeniden denenmeden önce bekleyeceği saniye (deneme sayısıyla çarpılır) |
+| `MULTICLAUDE_CLAUDE_BIN` | `claude` | Çağrılacak CLI (testler sahte bir CLI kullanıyor) |
+
+### Plan formatı
+
+```json
+{
+  "name": "todo-app",
+  "context": "Next.js 15 + TypeScript + Drizzle/Postgres. src/ yapısı. API {data|error} döndürüyor.",
+  "tasks": [
+    {"id": "schema", "title": "DB şeması + ortak tipler", "tier": "opus",
+     "depends_on": [], "files": ["src/db/**", "src/types/**"],
+     "prompt": "… `npx tsc --noEmit` geçince tamamdır."},
+    {"id": "api", "title": "Todo CRUD API", "tier": "sonnet",
+     "depends_on": ["schema"], "files": ["src/app/api/todos/**"],
+     "prompt": "…"}
+  ]
+}
+```
+
+| Alan | Zorunlu | Açıklama |
+|---|---|---|
+| `id` | ✓ | Benzersiz görev id'si |
+| `prompt` | ✓ | Kabul kriterleriyle birlikte, kendi başına anlaşılır talimat. Worker'lar senin sohbetini görmez. |
+| `tier` | | `opus` · `sonnet` (varsayılan) · `haiku` |
+| `effort` | | `low` · `medium` · `high` · `xhigh` · `max` |
+| `depends_on` | | Önce bitmesi gereken görev id'leri. Özetleri bu worker'a iletilir. |
+| `files` | | Bu görevin sahip olduğu yollar/glob'lar (`*`, `**` ve `?` çalışır, düz bir klasör adı altındaki her şeyi kapsar). Aynı anda çalışabilen iki görev aynı dosyaları sahiplenirse plan reddedilir. |
+| `max_budget_usd` | | Tek bir worker çağrısı için, API-eşdeğeri dolar cinsinden harcama sınırı. Sınıra ulaşan görev başarısız olur ve yeniden denenmez. |
+| `use_skills` | | `true` bu worker için Claude Code skill'lerini yeniden açar (varsayılan kapalı) |
+| `title` | | Raporlarda gösterilir |
+
 Plan, çalışmadan önce kontrol ediliyor: görev id'leri benzersiz olmalı, `depends_on` var olan görevleri göstermeli ve döngü oluşturmamalı, `tier` ile `effort` geçerli olmalı. Hatalı plan `Plan error:` mesajıyla durur ve hiçbir worker başlatmaz.
 
-Seçenekler ve plan formatının tamamı için [İngilizce README](README.md#cli) dosyasına bak.
+Her çalışma `.multiclaude/<zaman-damgası>-<ad>/` klasörüne yazıyor: `plan.json`, `state.json`, `report.md` ve `logs/` (her worker çağrısının tam çıktısı). Klasör kendini git'te yok sayıyor.
 
 ## Güvenlik
 
@@ -143,6 +183,32 @@ Seçenekler ve plan formatının tamamı için [İngilizce README](README.md#cli
 - **Otomatik commit atılmıyor.**
 - **Raporlardaki maliyetler tahmin.** CLI'nin verdiği API-eşdeğeri rakamlar, gerçek fatura değil.
 - **Sadece kullanma hakkın olan hesapları kullan**, örneğin kişisel ve iş hesapların. Kullanımının [Anthropic şartlarına](https://www.anthropic.com/legal) uyduğundan emin ol. Bu, bağımsız bir topluluk projesi; Anthropic ile bağlantısı yok ve Anthropic tarafından desteklenmiyor.
+
+## SSS
+
+<details>
+<summary><b>Birden fazla hesaba ihtiyacım var mı?</b></summary>
+
+Hayır. Tek hesapla da planlama, paralel worker'lar, model seçimi, doğrulama ve devam ettirilebilir çalışmalar var. Ek hesaplar kapasite ve yedekleme ekliyor.
+</details>
+
+<details>
+<summary><b>Neden Claude Code'un yerleşik alt ajanları değil?</b></summary>
+
+Alt ajanlar tek bir hesapta, tek bir oturumun içinde çalışıyor, yani aynı kullanım limitini paylaşıyorlar. multiclaude worker'ları ise ayrı başsız oturumlar: farklı hesaplarda çalışabiliyor ve hesaplar arasında taşınabiliyorlar.
+</details>
+
+<details>
+<summary><b>İki worker aynı dosyayı düzenlerse ne olur?</b></summary>
+
+Plan her göreve kendi `files` kapsamını veriyor ve motor, aynı anda çalışabilen görevlerin aynı dosyaları sahiplendiği bir planı reddediyor (kanıtlayabildiği çakışmaları buluyor, bu yüzden kapsamları net biçimde ayrı tut). Ortak dosyalar (tipler, şema, `package.json`) diğer görevlerin bağlı olduğu erken bir temel göreve girer. Worker'lara kapsamlarında kalmaları ve her istisnayı raporlarında belirtmeleri söyleniyor.
+</details>
+
+<details>
+<summary><b>Git deposu olmayan klasörlerde çalışır mı?</b></summary>
+
+Evet. Git sadece rapordaki değişiklik özetini göstermek için kullanılıyor.
+</details>
 
 ## Katkı
 

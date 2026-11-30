@@ -12,8 +12,8 @@ body:
   - type: textarea
     id: log
     attributes:
-      label: multiclaude output / report.md
-      description: Paste the relevant log lines. **Remove account e-mails and any secrets first.**
+      label: multiclaude output / report.md / worker log
+      description: Paste the relevant lines, for example from `report.md` or `.multiclaude/<run>/logs/`. **Remove account e-mails and any secrets first.**
       render: text
   - type: textarea
     id: plan
@@ -25,6 +25,6 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: "Output of `claude --version`, `python3 --version`, and your OS"
+      description: "Output of `multiclaude --version`, `multiclaude doctor`, `claude --version`, `python3 --version`, and your OS"
     validations:
       required: true
