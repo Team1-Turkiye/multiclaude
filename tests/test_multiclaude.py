@@ -294,6 +294,24 @@ class MulticlaudeTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: not any(pid_alive(p) for p in pids), 10), "a worker process survived")
         self.assertIn(self.state()["tasks"]["a"]["status"], ("pending", "running"))
 
+    def test_a_closed_terminal_stops_the_workers(self):
+        # Workers run in their own session, so the terminal's SIGHUP only reaches the engine; it must pass it on.
+        pidfile = self.tmp / "pids.txt"
+        engine = subprocess.Popen([sys.executable, str(ENGINE), "run", self.write_plan([{"id": "a", "prompt": "x"}])],
+                                  cwd=self.project, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  env=self.cli_env(env={"FAKE_HANG_TASKS": "a", "FAKE_PIDFILE": str(pidfile)}))
+        try:
+            self.assertTrue(wait_for(lambda: pidfile.exists() and len(pidfile.read_text().split()) == 2),
+                            "the worker never started")
+            pids = [int(x) for x in pidfile.read_text().split()]
+            engine.send_signal(signal.SIGHUP)
+            engine.wait(timeout=30)
+        finally:
+            if engine.poll() is None:
+                engine.kill()
+        self.assertEqual(engine.returncode, 129)
+        self.assertTrue(wait_for(lambda: not any(pid_alive(p) for p in pids), 10), "a worker process survived")
+
     # ------------------------------------------------------------------ file scopes
 
     def test_scope_overlap_is_found_without_inventing_any(self):
@@ -369,6 +387,14 @@ class MulticlaudeTest(unittest.TestCase):
         self.assertEqual(budgets, {"a": "0.5", "b": "2.5"})
         self.run_cli("run", self.write_plan([{"id": "c", "prompt": "z"}]))
         self.assertIsNone(self.calls()[-1]["max_budget"], "no budget unless asked for one")
+
+    def test_resume_can_change_the_default_budget(self):
+        plan = self.write_plan([{"id": "a", "prompt": "x"}])
+        self.run_cli("run", plan, "--max-budget-usd", "1.5", "--no-wait", limited=self.accounts, check=False)
+        self.assertEqual(self.calls()[-1]["max_budget"], "1.5")
+        self.assertNotIn("max_budget_usd", self.state()["tasks"]["a"], "the CLI default is not frozen into the run")
+        self.run_cli("resume", "--max-budget-usd", "5.5")
+        self.assertEqual(self.calls()[-1]["max_budget"], "5.5")
 
     def test_a_task_that_ran_out_of_budget_is_not_retried(self):
         plan = self.write_plan([{"id": "a", "prompt": "x", "max_budget_usd": 1}, {"id": "b", "prompt": "y", "depends_on": ["a"]}])
