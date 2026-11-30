@@ -6,9 +6,10 @@ import calendar
 import importlib.util
 import json
 import os
+import select
 import shutil
-import subprocess
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -555,6 +556,107 @@ class MulticlaudeTest(unittest.TestCase):
         (src / "projects" / "some-other-slug" / "abc.jsonl").write_text("{}\n")
         self.assertTrue(engine.migrate_session("abc", str(src), str(dst), str(self.project)))
         self.assertTrue((dst / "projects" / "some-other-slug" / "abc.jsonl").exists())
+
+    # ------------------------------------------------------------------ what a run leaves behind
+
+    def run_dir(self):
+        return sorted((self.project / ".multiclaude").glob("2*"))[-1]
+
+    def test_every_worker_call_keeps_its_full_output(self):
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}, {"id": "b", "prompt": "y"}]), fail=["b"])
+        logs = sorted((self.run_dir() / "logs").glob("*.json"))
+        self.assertEqual([f.name for f in logs], ["a-1.json", "b-1.json", "b-2.json"])
+        a, b = json.loads(logs[0].read_text()), json.loads(logs[1].read_text())
+        self.assertEqual((a["task"], a["attempt"], a["kind"]), ("a", 1, "ok"))
+        self.assertEqual(a["output"]["structured_output"]["status"], "done")
+        self.assertEqual((b["kind"], b["output"]["result"]), ("error", "Tool crashed"))
+
+    def test_a_task_id_cannot_make_a_log_leave_the_logs_folder(self):
+        self.run_cli("run", self.write_plan([{"id": "../evil", "prompt": "x"}]))
+        self.assertEqual([f.name for f in (self.run_dir() / "logs").glob("*")], [".._evil-1.json"])
+        self.assertFalse((self.run_dir() / "evil-1.json").exists())
+
+    def test_watch_shows_a_finished_run_and_returns(self):
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}, {"id": "b", "prompt": "y"}]), fail=["b"])
+        out = self.run_cli("watch", timeout=30).stdout
+        self.assertIn("1/2 done", out)
+        self.assertIn("1 failed", out)
+        self.assertRegex(out, r"✓ a\s+sonnet\s+done")
+        self.assertRegex(out, r"✗ b\s+sonnet\s+failed\s+attempt 2")
+
+    def test_watch_stops_when_no_engine_is_running_an_unfinished_run(self):
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), "--no-wait", limited=self.accounts)
+        out = self.run_cli("watch", timeout=30).stdout
+        self.assertIn("0/1 done", out)
+        self.assertIn("No multiclaude process is running this run", out)
+
+    def test_watch_follows_a_live_run_until_the_engine_is_gone(self):
+        pidfile = self.tmp / "pids.txt"
+        engine = subprocess.Popen([sys.executable, str(ENGINE), "run", self.write_plan([{"id": "a", "prompt": "x"}])],
+                                  cwd=self.project, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  env=self.cli_env(env={"FAKE_HANG_TASKS": "a", "FAKE_PIDFILE": str(pidfile)}))
+        watcher = None
+        try:
+            self.assertTrue(wait_for(lambda: pidfile.exists() and len(pidfile.read_text().split()) == 2),
+                            "the worker never started")
+            watcher = subprocess.Popen([sys.executable, str(ENGINE), "watch", "--interval", "0.5"], cwd=self.project,
+                                       stdout=subprocess.PIPE, text=True, env=self.cli_env())
+            self.assertTrue(select.select([watcher.stdout], [], [], 20)[0], "watch printed nothing")
+            self.assertIn("1 running", watcher.stdout.readline())
+            self.assertIsNone(watcher.poll(), "watch must keep following a run that is still going")
+            engine.send_signal(signal.SIGINT)  # the engine goes away, taking its worker with it
+            engine.wait(timeout=30)
+            rest = watcher.communicate(timeout=30)[0]
+        finally:
+            for proc in (engine, watcher):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+        self.assertIn("No multiclaude process is running this run", rest)
+        self.assertEqual(watcher.returncode, 0)
+
+    def test_doctor_passes_on_a_healthy_setup_without_spending_anything(self):
+        out = self.run_cli("doctor").stdout
+        self.assertIn("✓ Claude Code CLI: 0.0.0-fake", out)
+        self.assertIn("✓ Accounts: 3 found", out)
+        self.assertIn("Everything a run needs is in place", out)
+        self.assertEqual(self.calls(), [], "without --probe no message is sent")
+
+    def test_doctor_probe_tests_every_login_for_real(self):
+        p = self.run_cli("doctor", "--probe", check=False, timeout=60,
+                         env={"FAKE_AUTH_FAIL_ACCOUNTS": self.accounts[1], "FAKE_LIMITED_ACCOUNTS": self.accounts[2]})
+        self.assertEqual(p.returncode, 1, p.stdout)
+        lines = p.stdout.splitlines()
+        self.assertTrue(any("✓ login: logged in and answering" in l for l in lines))
+        self.assertTrue(any("✗ login: not logged in" in l and "/login" in l for l in lines))
+        self.assertTrue(any("! login: logged in, but its usage limit is reached" in l for l in lines))
+        self.assertIn("1 problem(s) to fix first", p.stdout)
+        self.assertEqual(sorted(c["event"] for c in self.calls()), ["probe", "probe-auth", "probe-limit"])
+
+    def test_doctor_reports_a_missing_cli_and_missing_accounts(self):
+        env, _ = self.make_home()
+        env["MULTICLAUDE_CLAUDE_BIN"] = str(self.tmp / "no-such-claude")
+        p = self.run_cli("doctor", env=env, check=False, timeout=30)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("✗ Claude Code CLI", p.stdout)
+        self.assertIn("✗ Accounts: No logged-in accounts found", p.stdout)
+        self.assertIn("2 problem(s) to fix first", p.stdout)
+
+    def test_version_is_reported(self):
+        self.assertRegex(self.run_cli("--version").stdout, r"^multiclaude \d+\.\d+\.\d+")
+
+    def test_state_files_carry_a_schema_version_and_newer_ones_are_refused(self):
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]))
+        path = self.run_dir() / "state.json"
+        state = json.loads(path.read_text())
+        self.assertEqual(state["schema"], 1)
+        del state["schema"]  # a run written before the version existed
+        path.write_text(json.dumps(state))
+        self.assertIn("multiclaude report", self.run_cli("status").stdout)
+        state["schema"] = 99
+        path.write_text(json.dumps(state))
+        p = self.run_cli("status", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("newer multiclaude", p.stderr)
 
     # ------------------------------------------------------------------ the default account (~/.claude)
 

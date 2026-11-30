@@ -10,7 +10,15 @@ cd multiclaude
 python3 -m unittest discover -s tests -v
 ```
 
-You **don't need Claude accounts** to work on the engine. [`tests/fake_claude.py`](tests/fake_claude.py) stands in for the `claude` CLI. It writes session transcripts and can simulate usage limits (`FAKE_LIMITED_ACCOUNTS`) and task failures (`FAKE_FAIL_TASKS`). The tests point the engine at it with `MULTICLAUDE_CLAUDE_BIN` and use throwaway account dirs through `MULTICLAUDE_ACCOUNTS`.
+You **don't need Claude accounts** to work on the engine. [`tests/fake_claude.py`](tests/fake_claude.py) stands in for the `claude` CLI. It writes session transcripts and can simulate usage limits (`FAKE_LIMITED_ACCOUNTS`) and task failures (`FAKE_FAIL_TASKS`). The tests point the engine at it with `MULTICLAUDE_CLAUDE_BIN` and use throwaway account dirs through `MULTICLAUDE_ACCOUNTS`. The header of `fake_claude.py` lists everything it can simulate (hangs, crashes, logged-out accounts, overload, a budget error and more).
+
+The fake copies what the real CLI does, so it can drift. [`tests/test_real_cli.py`](tests/test_real_cli.py) checks the copy against the real CLI. Those tests send a few tiny haiku messages with your own account, so they are off unless you ask:
+
+```bash
+MULTICLAUDE_E2E=1 python3 -m unittest discover -s tests -p 'test_real_cli.py' -v
+```
+
+Run them when you change how the engine calls `claude` (flags, session handling, reading its JSON).
 
 To try your branch for real:
 
@@ -25,7 +33,7 @@ cd /some/scratch/repo && multiclaude run /path/to/multiclaude/examples/plan.json
 |---|---|
 | `multiclaude.py` | The engine: plan validation, DAG scheduler, account picking, failover and resume, reports. One file, stdlib only. |
 | `skill/SKILL.md` | The Claude Code skill. It teaches the main chat how to plan, run, verify and report. |
-| `tests/` | End-to-end tests against the fake CLI |
+| `tests/` | End-to-end tests against the fake CLI, and opt-in tests against the real one (`test_real_cli.py`) |
 | `examples/` | Example plans |
 | `install.sh` | Links the CLI and skill |
 

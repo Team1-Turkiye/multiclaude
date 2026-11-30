@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "multiclaude"
+dynamic = ["version"]
+description = "Run a plan of Claude Code tasks in parallel across several accounts, and move a task to another account when one hits its usage limit."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["claude", "claude-code", "orchestration", "agents"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX",
+    "Environment :: Console",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Team1-Turkiye/multiclaude"
+Issues = "https://github.com/Team1-Turkiye/multiclaude/issues"
+
+[project.scripts]
+multiclaude = "multiclaude:main"
+
+[tool.setuptools]
+py-modules = ["multiclaude"]
+
+[tool.setuptools.dynamic]
+version = { attr = "multiclaude.__version__" }

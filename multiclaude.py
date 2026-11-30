@@ -8,7 +8,9 @@ Commands:
   multiclaude run plan.json        run a plan
   multiclaude resume [run_dir]     continue the latest (or given) unfinished run
   multiclaude status [run_dir]     print the run report
+  multiclaude watch [run_dir]      follow a run until it ends
   multiclaude accounts             list discovered accounts
+  multiclaude doctor [--probe]     check the setup: CLI, accounts, logins
 
 Plan format (JSON):
 {
@@ -32,17 +34,22 @@ import fcntl
 import glob
 import json
 import os
+import platform
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+__version__ = "0.1.0"
+STATE_SCHEMA = 1  # bump when state.json changes in a way an older multiclaude cannot read
 
 CLAUDE_BIN = os.environ.get("MULTICLAUDE_CLAUDE_BIN", "claude")
 MODELS = {"opus": "opus", "sonnet": "sonnet", "haiku": "haiku"}
@@ -321,6 +328,9 @@ class Run:
         self.dir = run_dir
         self.state_path = run_dir / "state.json"
         self.state = json.loads(self.state_path.read_text())
+        if self.state.get("schema", 1) > STATE_SCHEMA:
+            sys.exit(f"{run_dir} was written by a newer multiclaude (state schema {self.state['schema']}). "
+                     "Update multiclaude to use it.")
         self.cwd = self.state["cwd"]
 
     @classmethod
@@ -334,7 +344,8 @@ class Run:
         run_dir.mkdir()
         git_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True)
         state = {
-            "name": plan.get("name", "run"), "context": plan.get("context", ""), "cwd": str(cwd),
+            "schema": STATE_SCHEMA, "name": plan.get("name", "run"), "context": plan.get("context", ""),
+            "cwd": str(cwd),
             "created": datetime.now().isoformat(timespec="seconds"),
             "git_base": git_head.stdout.strip() if git_head.returncode == 0 else None,
             "tasks": {t["id"]: {**t, "tier": t.get("tier", "sonnet"), "depends_on": t.get("depends_on", []),
@@ -358,6 +369,18 @@ class Run:
 
 
 # ---------------------------------------------------------------- worker
+
+def save_worker_log(run: Run, t: dict, attempt: int, account: dict, seconds: float, kind: str, data: dict) -> None:
+    """Keep the worker's whole output: state.json only holds the first 300 characters of an error."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", t["id"])
+    try:
+        (run.dir / "logs").mkdir(exist_ok=True)
+        (run.dir / "logs" / f"{name}-{attempt}.json").write_text(json.dumps(
+            {"task": t["id"], "attempt": attempt, "account": account["email"], "seconds": round(seconds, 1),
+             "kind": kind, "output": data}, indent=2, ensure_ascii=False))
+    except OSError:
+        pass  # a missing log must never fail a task
+
 
 def build_prompt(run: Run, t: dict) -> str:
     parts = []
@@ -393,6 +416,10 @@ def call_claude(account: dict, t: dict, prompt: str, cwd: str, sid: str, resume:
     cmd += ["--disallowedTools", DENIED_TOOLS]  # the rule "never rewrite the shared tree", enforced and not only asked
     if t.get("max_budget_usd"):
         cmd += ["--max-budget-usd", str(t["max_budget_usd"])]
+    return run_claude(cmd, prompt, cwd, claude_env(account), timeout)
+
+
+def claude_env(account: dict) -> dict:
     env = {**os.environ, "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "PYTHONDONTWRITEBYTECODE": "1"}
     for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
         env.pop(k, None)
@@ -400,6 +427,11 @@ def call_claude(account: dict, t: dict, prompt: str, cwd: str, sid: str, resume:
         env.pop("CLAUDE_CONFIG_DIR", None)  # default account: use the CLI's own defaults, like a plain `claude`
     else:
         env["CLAUDE_CONFIG_DIR"] = account["dir"]
+    return env
+
+
+def run_claude(cmd: list, prompt: str, cwd: str, env: dict, timeout: int) -> dict:
+    """Run the CLI once and return its JSON result, or an `is_error` dict when it printed none."""
     # Own session, so a timeout (or Ctrl-C on the engine) can stop the worker and every process it started.
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, cwd=cwd, env=env, start_new_session=True)
@@ -563,6 +595,7 @@ class Scheduler:
             kind, text = classify(data), error_text(data)
             t["attempts"].append({"account": account["email"], "seconds": round(dt), "kind": kind,
                                   "error": text[:300] if data.get("is_error") else None})
+            save_worker_log(run, t, len(t["attempts"]), account, dt, kind, data)
 
             def give_up(why: str) -> None:
                 t["status"] = "failed"
@@ -700,6 +733,114 @@ def report(run: Run) -> str:
 
 # ---------------------------------------------------------------- cli
 
+def probe_account(account: dict, timeout: int = 120) -> tuple:
+    """Send one tiny message as this account. Returns (kind, detail) like a worker call: ok, limit, auth, ..."""
+    cmd = [CLAUDE_BIN, "-p", "--model", "haiku", "--output-format", "json", "--no-session-persistence",
+           "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "project,local",
+           "--disable-slash-commands"]
+    scratch = Path(tempfile.gettempdir()) / "multiclaude-probe"  # one fixed folder: one project entry, not one per probe
+    scratch.mkdir(exist_ok=True)
+    data = run_claude(cmd, "Reply with the single word OK.", str(scratch), claude_env(account), timeout)
+    return ("ok" if not data.get("is_error") else classify(data)), error_text(data)
+
+
+def doctor(probe: bool) -> int:
+    """Check the setup before a real run. Returns 1 if something that would stop a run is wrong."""
+    problems = 0
+
+    def show(ok: bool, label: str, detail: str = "", fatal: bool = True, indent: str = "") -> None:
+        nonlocal problems
+        problems += (not ok) and fatal
+        print(f"{indent}{'✓' if ok else '✗' if fatal else '!'} {label}" + (f": {detail}" if detail else ""))
+
+    py_ok = sys.version_info >= (3, 10)
+    show(py_ok, "Python", platform.python_version() + ("" if py_ok else " (3.10 or newer is needed)"))
+    cli = shutil.which(CLAUDE_BIN)
+    if not cli:
+        show(False, "Claude Code CLI", f"'{CLAUDE_BIN}' not found on PATH (set MULTICLAUDE_CLAUDE_BIN)")
+    else:
+        try:
+            v = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=30)
+            text = (v.stdout or v.stderr).strip()
+            show(v.returncode == 0, "Claude Code CLI", text.splitlines()[0] if text else f"exit status {v.returncode}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            show(False, "Claude Code CLI", f"cannot run {cli}: {e}")
+    show(bool(shutil.which("git")), "git", "used for the change summary in reports", fatal=False)
+    show(os.access(Path.cwd(), os.W_OK), "Working folder is writable", str(Path.cwd()))
+    try:
+        accounts = discover_accounts()
+    except SystemExit as e:
+        show(False, "Accounts", str(e))
+        accounts = []
+    else:
+        show(True, "Accounts", f"{len(accounts)} found")
+    for a in accounts:
+        creds = (Path(a["dir"]) / ".credentials.json").exists()
+        show(os.access(a["dir"], os.W_OK), a["email"], a["dir"], indent="  ")
+        if not probe:
+            note = "no .credentials.json (normal on macOS: the Keychain holds it). `doctor --probe` tests it for real"
+            show(creds, "stored login", "found" if creds else note, fatal=False, indent="    ")
+            continue
+        kind, detail = probe_account(a)
+        meaning = {"ok": "logged in and answering",
+                   "auth": f"not logged in ({detail[:80]}); {login_hint(a)}",
+                   "limit": f"logged in, but its usage limit is reached ({detail[:80]})",
+                   "transient": f"the API is overloaded or unavailable right now ({detail[:80]})"}
+        show(kind == "ok", "login", meaning.get(kind, f"the test message failed ({detail[:100]})"),
+             fatal=kind not in ("limit", "transient"), indent="    ")
+    print("\nEverything a run needs is in place." if not problems else f"\n{problems} problem(s) to fix first.")
+    return 1 if problems else 0
+
+
+TERMINAL = ("done", "partial", "failed", "skipped")
+
+
+def engine_running(run_dir: Path) -> bool:
+    """Is a multiclaude process holding this run's lock?"""
+    with open(run_dir / ".lock", "w") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def status_lines(run: Run) -> list:
+    ts = list(run.tasks.values())
+
+    def count(*states) -> int:
+        return sum(t["status"] in states for t in ts)
+
+    head = f"{count('done')}/{len(ts)} done · {count('running')} running · {count('pending')} waiting"
+    for state in ("partial", "failed", "skipped"):
+        if count(state):
+            head += f" · {count(state)} {state}"
+    lines = [head + f" · ${sum(t['cost'] for t in ts):.2f}"]
+    marks = {"done": "✓", "partial": "◐", "failed": "✗", "skipped": "⤼", "running": "▶", "pending": "·"}
+    for t in ts:
+        last = t["attempts"][-1] if t["attempts"] else None
+        note = f"attempt {len(t['attempts'])}, last: {last.get('kind') or 'error'}" if last else ""
+        lines.append(f"  {marks[t['status']]} {t['id']:<22} {t['tier']:<7} {t['status']:<8} {note}".rstrip())
+    return lines
+
+
+def watch(run_dir: Path, interval: float) -> None:
+    """Print the state of a run whenever it changes, until it ends or no engine is running it any more."""
+    shown = None
+    while True:
+        run = Run(run_dir)
+        lines = status_lines(run)
+        if lines != shown:
+            print(f"[{datetime.now():%H:%M:%S}] " + "\n".join(lines), flush=True)
+            shown = lines
+        if all(t["status"] in TERMINAL for t in run.tasks.values()):
+            return
+        if not engine_running(run_dir):
+            print("No multiclaude process is running this run. Continue with `multiclaude resume`.", flush=True)
+            return
+        time.sleep(interval)
+
+
 def require_claude_cli() -> None:
     if not shutil.which(CLAUDE_BIN):
         sys.exit(f"Cannot find the Claude Code CLI ('{CLAUDE_BIN}'). Install it, put it on PATH, "
@@ -748,6 +889,7 @@ def execute_run(run: Run, args) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"multiclaude {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("run", "resume"):
         p = sub.add_parser(name)
@@ -758,6 +900,11 @@ def main() -> None:
         p.add_argument("--max-budget-usd", type=float, help="spending limit per worker call, for tasks without "
                        "their own max_budget_usd (env: MULTICLAUDE_MAX_BUDGET_USD)")
     sub.add_parser("status").add_argument("target", nargs="?")
+    d = sub.add_parser("doctor", help="check the setup: CLI, accounts, logins")
+    d.add_argument("--probe", action="store_true", help="send one tiny haiku message per account to test its login")
+    w = sub.add_parser("watch", help="follow a run until it ends")
+    w.add_argument("target", nargs="?", help="run directory (default: the latest run)")
+    w.add_argument("--interval", type=float, default=2.0, help="seconds between checks")
     sub.add_parser("accounts")
     args = ap.parse_args()
     cwd = Path.cwd()
@@ -781,6 +928,15 @@ def main() -> None:
     elif args.cmd == "resume":
         require_claude_cli()
         execute_run(Run(Path(args.target) if args.target else latest_run(cwd)), args)
+    elif args.cmd == "doctor":
+        sys.exit(doctor(args.probe))
+    elif args.cmd == "watch":
+        if args.interval <= 0:
+            ap.error("--interval must be greater than 0")
+        try:
+            watch(Path(args.target) if args.target else latest_run(cwd), args.interval)
+        except KeyboardInterrupt:
+            pass
     elif args.cmd == "status":
         print(report(Run(Path(args.target) if args.target else latest_run(cwd))))
 

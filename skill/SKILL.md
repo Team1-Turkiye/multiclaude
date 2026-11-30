@@ -47,7 +47,7 @@ Run it in the **background** (Bash `run_in_background: true`, timeout 7200000):
 ```bash
 cd <project-root> && multiclaude run .multiclaude/plan-<name>.json
 ```
-You'll be notified when it finishes; don't poll. If the user asks in the meantime, check progress from the background output file or with `multiclaude status`.
+You'll be notified when it finishes; don't poll. If the user asks in the meantime, check progress from the background output file or with `multiclaude status` (`multiclaude watch` follows a run live until it ends). If the engine cannot start (no CLI, no logged-in account), `multiclaude doctor` says what to fix; the full output of every worker call is in `.multiclaude/<run>/logs/`.
 
 Engine behavior:
 - The plan is validated before anything starts. If the engine exits with `Plan error: ...` (missing field, unknown dependency, dependency cycle), fix the plan file and run it again.

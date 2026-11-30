@@ -31,6 +31,9 @@ import uuid
 from pathlib import Path
 
 args = sys.argv[1:]
+if "--version" in args:
+    print("0.0.0-fake (Claude Code)")
+    sys.exit(0)
 cfg_env = os.environ.get("CLAUDE_CONFIG_DIR")
 cfg = cfg_env or os.path.join(os.path.expanduser("~"), ".claude")  # the real CLI defaults to ~/.claude
 cwd = os.getcwd()
@@ -64,6 +67,17 @@ def fail(payload):
     print(json.dumps({"is_error": True, "session_id": sid, **payload}))
     sys.exit(1)
 
+
+if not resume and "# Your task" not in prompt:  # `multiclaude doctor --probe`: one tiny message, no task
+    if cfg in env_list("FAKE_AUTH_FAIL_ACCOUNTS"):
+        log({"event": "probe-auth"})
+        fail({"api_error_status": 401, "result": "Invalid API key · Please run /login"})
+    if cfg in env_list("FAKE_LIMITED_ACCOUNTS"):
+        log({"event": "probe-limit"})
+        fail({"api_error_status": 429, "result": os.environ.get("FAKE_LIMIT_MESSAGE", "Claude AI usage limit reached")})
+    log({"event": "probe"})
+    print(json.dumps({"is_error": False, "result": "OK", "session_id": str(uuid.uuid4())}))
+    sys.exit(0)
 
 if resume:
     transcript = proj / f"{resume}.jsonl"
