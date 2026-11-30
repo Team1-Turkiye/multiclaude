@@ -27,24 +27,33 @@ override with MULTICLAUDE_ACCOUNTS=dir1,dir2,...
 from __future__ import annotations
 
 import argparse
+import atexit
 import fcntl
 import glob
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
+import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 CLAUDE_BIN = os.environ.get("MULTICLAUDE_CLAUDE_BIN", "claude")
 MODELS = {"opus": "opus", "sonnet": "sonnet", "haiku": "haiku"}
 LIMIT_RE = re.compile(r"usage limit|rate limit|limit reached|hit your limit|quota|"
-                      r"requires usage credits|out of (extra )?usage|429|overloaded", re.I)
-LIMIT_COOLDOWN = int(os.environ.get("MULTICLAUDE_COOLDOWN", 15 * 60))  # a limited account is retried after this long
+                      r"requires usage credits|out of (extra )?usage", re.I)
+AUTH_RE = re.compile(r"invalid api key|please run /login|not logged in|oauth token.{0,40}(expired|revoked)|"
+                     r"authentication_error|invalid authentication", re.I)
+TRANSIENT_RE = re.compile(r"overloaded|service unavailable|bad gateway|gateway time-?out|temporarily unavailable", re.I)
+LIMIT_COOLDOWN = int(os.environ.get("MULTICLAUDE_COOLDOWN", 15 * 60))  # fallback when a limit message has no reset time
+RETRY_DELAY = int(os.environ.get("MULTICLAUDE_RETRY_DELAY", 30))  # seconds, times the attempt, after a transient API error
+MAX_TRANSIENT = 5  # transient API errors per task before it is given up
 WAIT_POLL = int(os.environ.get("MULTICLAUDE_WAIT_POLL", 5 * 60))  # poll interval when every account is limited
 
 WORKER_RULES = """You are one worker in a parallel team of AI engineers sharing ONE working tree.
@@ -55,6 +64,9 @@ Other workers are editing other files at the same time.
 - Be token-efficient: don't re-read files needlessly, no long explanations, no unrequested extras.
 - If a decision is genuinely ambiguous, pick the most sensible default and record it in `notes`.
 - Your final answer is a structured report for the orchestrator: concise and factual."""
+
+RESUME_PROMPT = ("Your previous session was interrupted (usage limit / error). Files you already wrote are "
+                 "still on disk. Check where you left off and FINISH the task, then give the final report.")
 
 REPORT_SCHEMA = {
     "type": "object",
@@ -69,10 +81,38 @@ REPORT_SCHEMA = {
 }
 
 lock = threading.RLock()
+CHILDREN: set = set()                   # running worker processes, stopped if the engine exits
+SHUTTING_DOWN = threading.Event()
 
 
 def log(msg: str) -> None:
     print(f"[{datetime.now():%H:%M:%S}] {msg}", file=sys.stderr, flush=True)
+
+
+def stop_groups(procs, grace: float = 3.0) -> None:
+    """Stop workers and everything they started. Each worker runs in its own process group."""
+    def kill(sig):
+        for p in procs:
+            try:
+                os.killpg(p.pid, sig)
+            except OSError:
+                pass  # the group is already gone
+    kill(signal.SIGTERM)
+    deadline = time.time() + grace
+    for p in procs:
+        try:
+            p.wait(max(deadline - time.time(), 0))
+        except subprocess.TimeoutExpired:
+            pass
+    kill(signal.SIGKILL)  # also reaches anything the worker left behind
+
+
+def stop_all_workers() -> None:
+    SHUTTING_DOWN.set()
+    stop_groups(list(CHILDREN), grace=2)
+
+
+atexit.register(stop_all_workers)
 
 
 # ---------------------------------------------------------------- accounts
@@ -117,8 +157,7 @@ def migrate_session(sid: str, src_dir: str, dst_dir: str, cwd: str) -> bool:
     src = session_file(src_dir, cwd, sid)
     if not src:
         return False
-    slug = re.sub(r"[^a-zA-Z0-9]", "-", os.path.realpath(cwd))
-    dst = Path(dst_dir) / "projects" / slug / f"{sid}.jsonl"
+    dst = Path(dst_dir) / "projects" / src.parent.name / f"{sid}.jsonl"  # same project folder name as the source
     if src.resolve() != dst.resolve():
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
@@ -244,12 +283,13 @@ def build_prompt(run: Run, t: dict) -> str:
         parts.append("# Already completed by teammates (you can build on this)")
         for d in deps:
             r = d.get("report") or {}
-            parts.append(f"- [{d['id']}] {r.get('summary', '')} Files: {', '.join(r.get('files_changed', []))}"
+            flag = " (PARTIAL: not fully finished, check its notes)" if d["status"] == "partial" else ""
+            parts.append(f"- [{d['id']}]{flag} {r.get('summary', '')} Files: {', '.join(r.get('files_changed', []))}"
                          + (f" Notes: {r['notes']}" if r.get("notes") else ""))
     return "\n".join(parts)
 
 
-def call_claude(account: dict, t: dict, prompt: str, cwd: str, resume_sid: str | None, timeout: int) -> dict:
+def call_claude(account: dict, t: dict, prompt: str, cwd: str, sid: str, resume: bool, timeout: int) -> dict:
     cmd = [CLAUDE_BIN, "-p", "--model", MODELS[t["tier"]], "--output-format", "json",
            "--permission-mode", "bypassPermissions",
            # token savings: no MCP servers, skill listing, or user plugins/hooks
@@ -261,8 +301,7 @@ def call_claude(account: dict, t: dict, prompt: str, cwd: str, resume_sid: str |
         cmd.append("--disable-slash-commands")
     if t.get("effort"):
         cmd += ["--effort", t["effort"]]
-    if resume_sid:
-        cmd += ["--resume", resume_sid]
+    cmd += ["--resume", sid] if resume else ["--session-id", sid]
     env = {**os.environ, "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "PYTHONDONTWRITEBYTECODE": "1"}
     for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
         env.pop(k, None)
@@ -270,19 +309,77 @@ def call_claude(account: dict, t: dict, prompt: str, cwd: str, resume_sid: str |
         env.pop("CLAUDE_CONFIG_DIR", None)  # default account: use the CLI's own defaults, like a plain `claude`
     else:
         env["CLAUDE_CONFIG_DIR"] = account["dir"]
+    # Own session, so a timeout (or Ctrl-C on the engine) can stop the worker and every process it started.
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, cwd=cwd, env=env, start_new_session=True)
+    CHILDREN.add(proc)
     try:
-        p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=cwd, env=env, timeout=timeout)
+        out, err = proc.communicate(prompt, timeout=timeout)
     except subprocess.TimeoutExpired:
+        stop_groups([proc])
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
         return {"is_error": True, "result": f"timeout ({timeout}s)", "_timeout": True}
+    finally:
+        CHILDREN.discard(proc)
     try:
-        return json.loads(p.stdout)
+        return json.loads(out)
     except json.JSONDecodeError:
-        return {"is_error": True, "result": (p.stdout + "\n" + p.stderr).strip()[-1500:]}
+        return {"is_error": True, "result": (out + "\n" + err).strip()[-1500:]}
 
 
-def is_limit(data: dict) -> bool:
-    return bool(data.get("is_error")) and (data.get("api_error_status") == 429
-                                           or bool(LIMIT_RE.search(str(data.get("result", "")))))
+def classify(data: dict) -> str:
+    """What a worker call ended in: ok, limit (this account is out of usage), auth (this account is not logged in),
+    transient (the API is overloaded or down, any account would do), timeout, or error."""
+    if data.get("_timeout"):
+        return "timeout"
+    if not data.get("is_error"):
+        return "ok" if data.get("structured_output") else "error"
+    status, text = data.get("api_error_status"), str(data.get("result", ""))
+    if status in (401, 403) or AUTH_RE.search(text):
+        return "auth"
+    if status == 429 or LIMIT_RE.search(text):
+        return "limit"
+    if status in (500, 502, 503, 504, 529) or TRANSIENT_RE.search(text):
+        return "transient"
+    return "error"
+
+
+def limit_reset(text: str, now: float | None = None) -> float | None:
+    """When a usage-limit message says the limit resets (epoch seconds): `...|1790000000` or `resets 3pm (Zone)`."""
+    now = time.time() if now is None else now
+    m = re.search(r"\|(\d{10})\b", text)
+    if m:
+        return float(m.group(1))
+    m = re.search(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*\(([^)]+)\))?", text, re.I)
+    if not m or not 1 <= int(m.group(1)) <= 12 or int(m.group(2) or 0) > 59:
+        return None
+    hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
+    try:
+        zone = ZoneInfo(m.group(4)) if m.group(4) else None
+    except Exception:  # unknown zone name: read the time as local time
+        zone = None
+    at = datetime.fromtimestamp(now, zone).replace(hour=hour, minute=int(m.group(2) or 0), second=0, microsecond=0)
+    if at.timestamp() <= now:
+        at += timedelta(days=1)
+    return at.timestamp()
+
+
+def cooldown_until(text: str, now: float | None = None) -> float:
+    """Until when a limited account is left alone: its reset time, else the fixed cooldown."""
+    now = time.time() if now is None else now
+    reset = limit_reset(text, now)
+    if reset is not None and now < reset <= now + 8 * 86400:
+        return reset + 60  # a minute of margin
+    return now + LIMIT_COOLDOWN
+
+
+def login_hint(account: dict) -> str:
+    if account.get("implicit_config"):
+        return "run `claude` and log in with /login"
+    return f"run `CLAUDE_CONFIG_DIR={account['dir']} claude` and log in with /login"
 
 
 # ---------------------------------------------------------------- scheduler
@@ -294,7 +391,7 @@ class Scheduler:
 
     def pick_account(self, prefer_not: str | None = None) -> dict | None:
         now = time.time()
-        free = [a for a in self.accounts if a["limited_until"] <= now]
+        free = [a for a in self.accounts if not a.get("disabled") and a["limited_until"] <= now]
         if not free:
             return None
         free.sort(key=lambda a: (a["dir"] == prefer_not, a["running"], a["started"]))
@@ -311,7 +408,7 @@ class Scheduler:
                 t["report"] = {"summary": "A task it depends on failed."}
                 self.run.save()
                 log(f"⤼ {t['id']} skipped (dependency failed)")
-            elif all(s == "done" for s in dep_status):
+            elif all(s in ("done", "partial") for s in dep_status) and t.get("not_before", 0) <= time.time():
                 out.append(t)
         # start opus/critical work first (usually takes longer)
         out.sort(key=lambda t: t["tier"] != "opus")
@@ -337,47 +434,74 @@ class Scheduler:
 
     def _execute(self, t: dict, account: dict) -> None:
         run = self.run
-        resume_sid = t.get("session_id")
-        if resume_sid and t.get("account") and t["account"] != account["dir"]:
-            if migrate_session(resume_sid, t["account"], account["dir"], run.cwd):
-                log(f"⇄ {t['id']} session moved {Path(t['account']).name} → {Path(account['dir']).name}")
-            else:
-                resume_sid = None
-        prompt = ("Your previous session was interrupted (usage limit / error). Files you already wrote are "
-                  "still on disk. Check where you left off and FINISH the task, then give the final report."
-                  if resume_sid else build_prompt(run, t))
-        t["account"] = account["dir"]
+        sid, resume = t.get("session_id"), False
+        if sid:
+            src = t.get("account")
+            if src and src != account["dir"] and migrate_session(sid, src, account["dir"], run.cwd):
+                log(f"⇄ {t['id']} session moved {Path(src).name} → {Path(account['dir']).name}")
+            resume = session_file(account["dir"], run.cwd, sid) is not None  # no transcript: start over, same id
+        else:
+            sid = str(uuid.uuid4())
+        with lock:
+            t["session_id"], t["account"] = sid, account["dir"]
+            run.save()  # on disk before the worker starts, so even a crash or kill -9 leaves a session to resume
+        prompt = RESUME_PROMPT if resume else build_prompt(run, t)
         model_label = t["tier"] + (f"/{t['effort']}" if t.get("effort") else "")
-        log(f"▶ {t['id']} [{model_label}] @ {account['email']}" + (" (resume)" if resume_sid else ""))
+        log(f"▶ {t['id']} [{model_label}] @ {account['email']}" + (" (resume)" if resume else ""))
         t0 = time.time()
-        data = call_claude(account, t, prompt, run.cwd, resume_sid, self.timeout)
+        data = call_claude(account, t, prompt, run.cwd, sid, resume, self.timeout)
         dt = time.time() - t0
+        if SHUTTING_DOWN.is_set():  # the engine is exiting and stopped this worker: leave the task for `resume`
+            with lock:
+                t["status"] = "pending"
+                run.save()
+            return
         with lock:
             t["seconds"] += dt
             t["cost"] += data.get("total_cost_usd") or 0.0
             if data.get("session_id"):
                 t["session_id"] = data["session_id"]
-            t["attempts"].append({"account": account["email"], "seconds": round(dt),
-                                  "error": str(data.get("result"))[:300] if data.get("is_error") else None})
-            if is_limit(data):
-                account["limited_until"] = time.time() + LIMIT_COOLDOWN
+            kind, text = classify(data), str(data.get("result"))
+            t["attempts"].append({"account": account["email"], "seconds": round(dt), "kind": kind,
+                                  "error": text[:300] if data.get("is_error") else None})
+
+            def give_up(why: str) -> None:
+                t["status"] = "failed"
+                t["report"] = {"status": "failed", "summary": why[:500], "files_changed": [],
+                               "verification": "", "notes": ""}
+                log(f"✗ {t['id']} failed")
+
+            if kind == "limit":
+                account["limited_until"] = cooldown_until(text)
                 t["status"] = "pending"
-                log(f"⛔ {account['email']} hit its limit → {t['id']} will continue on another account")
-            elif data.get("is_error") or not data.get("structured_output"):
-                errors = sum(1 for a in t["attempts"] if a["error"] and not LIMIT_RE.search(a["error"]))
-                if errors < 2:
-                    t["status"] = "pending"
-                    log(f"⚠ {t['id']} error, retrying: {str(data.get('result'))[:150]}")
+                log(f"⛔ {account['email']} hit its limit (back in {(account['limited_until'] - time.time()) / 60:.0f}"
+                    f" min) → {t['id']} will continue on another account")
+            elif kind == "auth":
+                account["disabled"] = True
+                t["status"] = "pending"
+                log(f"⛔ {account['email']} is not logged in ({text[:80]}). Skipping it for this run; "
+                    f"{login_hint(account)}.")
+            elif kind == "transient":
+                tries = sum(1 for a in t["attempts"] if a.get("kind") == "transient")
+                if tries < MAX_TRANSIENT:
+                    t["status"], t["not_before"] = "pending", time.time() + RETRY_DELAY * tries
+                    log(f"⚠ {t['id']}: the API is overloaded or unavailable, retrying in {RETRY_DELAY * tries}s")
                 else:
-                    t["status"] = "failed"
-                    t["report"] = {"status": "failed", "summary": str(data.get("result"))[:500],
-                                   "files_changed": [], "verification": "", "notes": ""}
-                    log(f"✗ {t['id']} failed")
+                    give_up(text)
+            elif kind in ("error", "timeout"):
+                if re.search(r"no conversation found|already in use", text, re.I):
+                    t["session_id"] = None  # this session cannot be used: the next attempt starts a new one
+                if sum(1 for a in t["attempts"] if a.get("kind") in ("error", "timeout")) < 2:
+                    t["status"] = "pending"
+                    log(f"⚠ {t['id']} error, retrying: {text[:150]}")
+                else:
+                    give_up(text)
             else:
                 rep = data["structured_output"]
                 t["report"] = rep
-                t["status"] = "done" if rep.get("status") != "failed" else "failed"
-                log(f"{'✓' if t['status'] == 'done' else '✗'} {t['id']} {rep.get('status')} ({t['seconds']:.0f}s)")
+                t["status"] = {"failed": "failed", "partial": "partial"}.get(rep.get("status"), "done")
+                mark = {"done": "✓", "partial": "◐", "failed": "✗"}[t["status"]]
+                log(f"{mark} {t['id']} {rep.get('status')} ({t['seconds']:.0f}s)")
             run.save()
 
     def loop(self) -> None:
@@ -412,11 +536,15 @@ class Scheduler:
                 active += 1
                 started = True
             if ready and active == 0 and not started:
-                # every account is limited
+                usable = [a for a in self.accounts if not a.get("disabled")]
+                if not usable:
+                    log("⛔ No account is logged in any more. Fix the logins, then continue with `multiclaude resume`.")
+                    return
+                # every usable account is limited
                 if not self.wait:
                     log("⛔ All accounts are limited. Continue later with `multiclaude resume`.")
                     return
-                soonest = min(a["limited_until"] for a in self.accounts) - time.time()
+                soonest = min(a["limited_until"] for a in usable) - time.time()
                 log(f"⏳ All accounts are limited, retrying in {max(soonest, 0) / 60:.0f} min…")
                 time.sleep(max(min(soonest, WAIT_POLL), 30))
                 continue
@@ -455,6 +583,9 @@ def report(run: Run) -> str:
         lines += ["## Git changes", "```", stat or "(no tracked changes)", "```"]
         if untracked:
             lines.append(f"New files ({len(untracked)}): " + ", ".join(untracked[:40]))
+    partial = [t["id"] for t in ts if t["status"] == "partial"]
+    if partial:
+        lines += ["", f"⚠ Partial: {', '.join(partial)}. The work is incomplete, read their notes before relying on it."]
     unfinished = [t["id"] for t in ts if t["status"] in ("pending", "running")]
     if unfinished:
         lines += ["", f"⚠ Unfinished: {', '.join(unfinished)} → `multiclaude resume {run.dir}`"]
@@ -494,7 +625,13 @@ def execute_run(run: Run, args) -> None:
     accounts = discover_accounts()
     log(f"{len(run.tasks)} tasks, {len(accounts)} accounts ({', '.join(a['email'] for a in accounts)}), "
         f"parallel={args.parallel} → {run.dir}")
-    Scheduler(run, accounts, args.parallel, args.timeout, not args.no_wait).loop()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # the exit handler then stops the workers
+    try:
+        Scheduler(run, accounts, args.parallel, args.timeout, not args.no_wait).loop()
+    except KeyboardInterrupt:
+        stop_all_workers()
+        print("\nInterrupted: workers stopped. Continue later with `multiclaude resume`.", file=sys.stderr)
+        sys.exit(130)
     rep = report(run)
     (run.dir / "report.md").write_text(rep + "\n")
     print(rep)

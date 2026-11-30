@@ -76,7 +76,11 @@ flowchart LR
 
 ### Hesaplar arası devam
 
-Claude Code oturumları `$CLAUDE_CONFIG_DIR/projects/<klasör-adı>/<oturum-id>.jsonl` dosyasında tutuyor. Bu dosyayı başka bir hesabın klasörüne kopyalamak, o hesabın konuşmayı devam ettirmesi için yeterli. Worker'ın yazdığı dosyalar zaten ortak çalışma klasöründe duruyor. Tüm hesaplar limitteyse motor bekleyip tekrar deniyor (`--no-wait` ile beklemek yerine çıkıyor). `multiclaude resume` işi sonradan, başka bir sohbetten bile devam ettirebiliyor.
+Claude Code oturumları `$CLAUDE_CONFIG_DIR/projects/<klasör-adı>/<oturum-id>.jsonl` dosyasında tutuyor. Bu dosyayı başka bir hesabın klasörüne kopyalamak, o hesabın konuşmayı devam ettirmesi için yeterli. Worker'ın yazdığı dosyalar zaten ortak çalışma klasöründe duruyor. Motor her görevin oturum id'sini kendisi seçip worker başlamadan diske yazıyor. Her denemede diskteki duruma bakıyor: seçilen hesapta transkript varsa (hesap değiştiyse önce kopyalanıyor) worker `--resume` ile devam ediyor, yoksa aynı id ile yeni oturum açılıyor. Yani timeout, çökme veya `kill -9` oturumu kaybettirmiyor.
+
+Limite takılan hesap, limit mesajındaki sıfırlanma saatine kadar (artı bir dakika) bekletiliyor. Mesajda saat yoksa `MULTICLAUDE_COOLDOWN` saniye bekliyor. Girişi düşmüş hesap o çalışma boyunca atlanıyor ve log tekrar nasıl giriş yapılacağını söylüyor. Aşırı yüklenmiş API, artan bir beklemeyle herhangi bir hesapta yeniden deneniyor ve hesabı beklemeye almıyor. Tüm hesaplar limitteyse motor bekleyip tekrar deniyor (`--no-wait` ile beklemek yerine çıkıyor). `multiclaude resume` işi sonradan, başka bir sohbetten bile devam ettirebiliyor.
+
+Worker'lar kendi süreç grubunda çalışıyor. Timeout, Ctrl-C veya `kill` worker'ı ve başlattığı her şeyi durduruyor, yarım kalan çalışma devam ettirilebilir kalıyor.
 
 ### Token tasarrufu
 

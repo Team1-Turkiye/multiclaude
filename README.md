@@ -83,13 +83,19 @@ sequenceDiagram
     participant B as Account B
     E->>A: claude -p (task "auth")
     A-->>E: usage limit reached (session abc)
-    Note over E: cool down A for 15 min
+    Note over E: cool down A until its limit resets
     E->>B: copy projects/<slug>/abc.jsonl into B
     E->>B: claude -p --resume abc "finish the task"
     B-->>E: structured report ✓
 ```
 
-Claude Code stores sessions at `$CLAUDE_CONFIG_DIR/projects/<cwd-slug>/<session-id>.jsonl`. Copying that file to another config dir is enough for that account to resume the conversation. Files the worker already wrote are still in the shared working tree. If every account is limited, the engine waits and retries (`--no-wait` exits instead). `multiclaude resume` picks the run up later, even from a different chat.
+Claude Code stores sessions at `$CLAUDE_CONFIG_DIR/projects/<cwd-slug>/<session-id>.jsonl`. Copying that file to another config dir is enough for that account to resume the conversation. Files the worker already wrote are still in the shared working tree.
+
+The engine picks each task's session id itself and saves it before the worker starts. Every attempt then looks at what is on disk: if the transcript exists on the chosen account (after copying it over when the account changed) the worker is resumed with `--resume`, otherwise a new session starts under the same id. A timeout, a crash or `kill -9` therefore never loses the session.
+
+A limited account is left alone until the reset time in the limit message (plus a minute), or for `MULTICLAUDE_COOLDOWN` seconds when the message has none. An account that is no longer logged in is skipped for the rest of the run, and the log says how to log in again. An overloaded API is retried with a growing delay on any account and never cools an account down. If every account is limited, the engine waits and retries (`--no-wait` exits instead). `multiclaude resume` picks the run up later, even from a different chat.
+
+Workers run in their own process group. A timeout, Ctrl-C or `kill` stops the worker and everything it started, and an interrupted run stays resumable.
 
 ### Token efficiency
 
@@ -145,7 +151,8 @@ multiclaude accounts             # list discovered accounts
 | `--timeout SECONDS` | `3600` | Per task attempt |
 | `--no-wait` | off | Exit instead of waiting when every account is limited |
 | `MULTICLAUDE_ACCOUNTS` | `~/.claude,~/.claude_*` | Config dirs to use |
-| `MULTICLAUDE_COOLDOWN` | `900` | Seconds before a limited account is retried |
+| `MULTICLAUDE_COOLDOWN` | `900` | Seconds before a limited account is retried when its limit message has no reset time |
+| `MULTICLAUDE_RETRY_DELAY` | `30` | Seconds (times the attempt number) before a task is retried after an overloaded API |
 | `MULTICLAUDE_CLAUDE_BIN` | `claude` | CLI to call (the tests use a fake) |
 
 ### Plan format

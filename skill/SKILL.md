@@ -54,6 +54,8 @@ Engine behavior:
 - On a limit error, the task moves to another account and continues from the same point.
 - If every account is limited, it waits and retries every 15 minutes (`--no-wait` exits instead).
 - After a regular error it retries once, then marks the task `failed`. Tasks that depend on a failed task are marked `skipped`.
+- A task that reports `partial` keeps that status. Tasks that depend on it still run, but are told its work is incomplete.
+- An account that is no longer logged in is skipped for the rest of the run (the log says how to log in again). If none is left the engine stops; tell the user, then `multiclaude resume` after they log in.
 - State lives in `.multiclaude/<run>/state.json`. If the process dies, `multiclaude resume` continues where it left off, even from another chat or another account.
 
 ## 4. Check (don't skip)
@@ -62,7 +64,7 @@ When the run ends, read the report the engine printed (also in `.multiclaude/<ru
 2. **Read the diffs of the opus-tier (security, UI, critical) parts yourself** (`git diff <git_base>` plus new files). Skim the sonnet parts and check that the pieces fit together (imports, API contract, env variables).
 3. Make sure the decisions in the workers' `notes` are consistent. Fix contradictions.
 4. Fix small problems yourself. For large missing or broken parts, write a short follow-up plan (only the needed tasks) and run `multiclaude run` again.
-5. If anything is `failed`/`skipped`, find the cause and either rerun it or do it yourself.
+5. If anything is `failed`/`skipped`/`partial`, find the cause (for `partial`, read its notes) and either rerun it or do it yourself.
 
 ## 5. Final report (in the chat, in the user's language)
 Short and clear:

@@ -2,14 +2,17 @@
 
 Run with:  python3 -m unittest discover -s tests -v
 """
+import calendar
 import importlib.util
 import json
 import os
 import shutil
 import subprocess
+import signal
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,6 +20,26 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "multiclaude.py"
 FAKE = Path(__file__).resolve().parent / "fake_claude.py"
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(state) and not state.startswith("Z")  # a zombie is dead, it is only waiting to be reaped
+
+
+def wait_for(condition, seconds=30):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if condition():
+            return True
+        time.sleep(0.2)
+    return False
 
 
 def load_engine():
@@ -43,7 +66,7 @@ class MulticlaudeTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_cli(self, *args, limited=(), fail=(), check=True, env=None, timeout=120):
+    def cli_env(self, limited=(), fail=(), env=None):
         """`env` overrides the defaults below; a value of None removes the variable."""
         full = {**os.environ,
                 "MULTICLAUDE_CLAUDE_BIN": str(FAKE),
@@ -56,8 +79,11 @@ class MulticlaudeTest(unittest.TestCase):
                 full.pop(key, None)
             else:
                 full[key] = value
-        p = subprocess.run([sys.executable, str(ENGINE), *args], cwd=self.project, env=full,
-                           capture_output=True, text=True, timeout=timeout)
+        return full
+
+    def run_cli(self, *args, limited=(), fail=(), check=True, env=None, timeout=120):
+        p = subprocess.run([sys.executable, str(ENGINE), *args], cwd=self.project,
+                           env=self.cli_env(limited, fail, env), capture_output=True, text=True, timeout=timeout)
         if check and p.returncode != 0:
             self.fail(f"exit {p.returncode}\nstdout:\n{p.stdout}\nstderr:\n{p.stderr}")
         return p
@@ -234,6 +260,209 @@ class MulticlaudeTest(unittest.TestCase):
         self.assertIn("boom", run.tasks["a"]["report"]["summary"])
         self.assertEqual(run.tasks["b"]["status"], "skipped")
         self.assertEqual([a["running"] for a in accounts], [0, 0, 0])
+
+    # ------------------------------------------------------------------ stopping workers
+
+    def test_timeout_stops_the_worker_and_everything_it_started(self):
+        pidfile = self.tmp / "pids.txt"
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), "--timeout", "2",
+                     env={"FAKE_HANG_TASKS": "a", "FAKE_PIDFILE": str(pidfile)}, timeout=90)
+        pids = [int(x) for x in pidfile.read_text().split()]
+        self.assertEqual(len(pids), 4, "two attempts, each with a worker and the child it started")
+        self.assertTrue(wait_for(lambda: not any(pid_alive(p) for p in pids), 10), "a worker process survived")
+        self.assertEqual(self.state()["tasks"]["a"]["status"], "failed")
+
+    def test_ctrl_c_stops_the_workers_and_leaves_the_run_resumable(self):
+        pidfile = self.tmp / "pids.txt"
+        engine = subprocess.Popen([sys.executable, str(ENGINE), "run", self.write_plan([{"id": "a", "prompt": "x"}])],
+                                  cwd=self.project, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                  env=self.cli_env(env={"FAKE_HANG_TASKS": "a", "FAKE_PIDFILE": str(pidfile)}))
+        try:
+            self.assertTrue(wait_for(lambda: pidfile.exists() and len(pidfile.read_text().split()) == 2),
+                            "the worker never started")
+            pids = [int(x) for x in pidfile.read_text().split()]
+            engine.send_signal(signal.SIGINT)
+            engine.wait(timeout=30)
+        finally:
+            if engine.poll() is None:
+                engine.kill()
+        err = engine.stderr.read()
+        engine.stderr.close()
+        self.assertEqual(engine.returncode, 130, err)
+        self.assertIn("multiclaude resume", err)
+        self.assertTrue(wait_for(lambda: not any(pid_alive(p) for p in pids), 10), "a worker process survived")
+        self.assertIn(self.state()["tasks"]["a"]["status"], ("pending", "running"))
+
+    # ------------------------------------------------------------------ telling errors apart
+
+    def test_classify_tells_limits_logins_and_outages_apart(self):
+        classify = load_engine().classify
+        ok = {"is_error": False, "structured_output": {"status": "done"}}
+        cases = [
+            (ok, "ok"),
+            ({"is_error": False}, "error"),
+            ({"_timeout": True, "is_error": True}, "timeout"),
+            ({"is_error": True, "api_error_status": 429, "result": "x"}, "limit"),
+            ({"is_error": True, "result": "Claude AI usage limit reached|1790000000"}, "limit"),
+            ({"is_error": True, "result": "You've hit your limit · resets 3pm (Europe/Istanbul)"}, "limit"),
+            ({"is_error": True, "api_error_status": 401, "result": "x"}, "auth"),
+            ({"is_error": True, "result": "Invalid API key · Please run /login"}, "auth"),
+            ({"is_error": True, "result": "OAuth token has expired. Please run /login"}, "auth"),
+            ({"is_error": True, "api_error_status": 529, "result": "x"}, "transient"),
+            ({"is_error": True, "result": "Overloaded"}, "transient"),
+            ({"is_error": True, "result": "Service Unavailable"}, "transient"),
+            ({"is_error": True, "result": "Tool crashed"}, "error"),
+            ({"is_error": True, "result": "failed at line 429 of build.log"}, "error"),  # "429" alone is not a limit
+        ]
+        for data, expected in cases:
+            with self.subTest(data=data):
+                self.assertEqual(classify(data), expected)
+
+    def test_limit_reset_time_is_read_from_the_message(self):
+        engine = load_engine()
+        now = calendar.timegm((2026, 11, 29, 10, 0, 0))  # 10:00 UTC
+        day = 86400
+
+        def at(hour, minute):
+            return float(calendar.timegm((2026, 11, 29, hour, minute, 0)))
+
+        cases = [
+            ("usage limit reached|1790000000", 1790000000.0),
+            ("hit your limit · resets 3pm (UTC)", at(15, 0)),
+            ("resets 3:30pm (UTC)", at(15, 30)),
+            ("resets 9am (UTC)", at(9, 0) + day),        # already past today: tomorrow
+            ("resets 12am (UTC)", at(0, 0) + day),
+            ("resets 12pm (UTC)", at(12, 0)),
+            ("5-hour limit reached", None),
+            ("resets 13pm (UTC)", None),
+            ("resets 3:75pm (UTC)", None),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(engine.limit_reset(text, now), expected)
+
+    def test_cooldown_follows_the_reset_time_and_falls_back_to_a_fixed_one(self):
+        engine = load_engine()
+        now = calendar.timegm((2026, 11, 29, 10, 0, 0))
+        self.assertEqual(engine.cooldown_until(f"usage limit reached|{now + 3 * 3600}", now), now + 3 * 3600 + 60)
+        for text in ("usage limit reached", f"usage limit reached|{now - 100}",
+                     f"usage limit reached|{now + 30 * 86400}"):  # no time, already past, absurdly far
+            with self.subTest(text=text):
+                self.assertEqual(engine.cooldown_until(text, now), now + engine.LIMIT_COOLDOWN)
+
+    def test_account_is_cooled_down_until_the_reset_time_in_the_message(self):
+        engine = load_engine()
+        reset = int(time.time()) + 3 * 3600
+        run = engine.Run.create({"name": "r", "tasks": [{"id": "a", "prompt": "x"}]}, self.project)
+        accounts = [{"dir": d, "email": f"user{i}@example.com", "implicit_config": False,
+                     "running": 0, "started": 0, "limited_until": 0} for i, d in enumerate(self.accounts[:2])]
+
+        def fake_call(account, t, prompt, cwd, sid, resume, timeout):
+            if account is accounts[0]:
+                return {"is_error": True, "session_id": sid, "result": f"Claude AI usage limit reached|{reset}"}
+            return {"is_error": False, "session_id": sid, "structured_output": {
+                "status": "done", "summary": "ok", "files_changed": [], "verification": "", "notes": ""}}
+
+        scheduler = engine.Scheduler(run, accounts, parallel=1, timeout=5, wait=False)
+        with mock.patch.object(engine, "call_claude", fake_call):
+            thread = threading.Thread(target=scheduler.loop, daemon=True)
+            thread.start()
+            thread.join(30)
+        self.assertEqual(run.tasks["a"]["status"], "done")
+        self.assertEqual(accounts[0]["limited_until"], reset + 60)
+
+    def test_account_that_is_not_logged_in_is_skipped_for_the_rest_of_the_run(self):
+        plan = self.write_plan([{"id": "a", "prompt": "x"}, {"id": "b", "prompt": "y"}, {"id": "c", "prompt": "z"}])
+        p = self.run_cli("run", plan, "--parallel", "1", env={"FAKE_AUTH_FAIL_ACCOUNTS": self.accounts[0]})
+        self.assertTrue(all(t["status"] == "done" for t in self.state()["tasks"].values()))
+        self.assertEqual(len([c for c in self.calls() if c["event"] == "auth"]), 1, "tried once, then left alone")
+        self.assertIn("not logged in", p.stderr)
+        self.assertIn("claude", p.stderr)
+
+    def test_run_stops_with_a_clear_message_when_no_account_is_logged_in(self):
+        p = self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), timeout=60,
+                         env={"FAKE_AUTH_FAIL_ACCOUNTS": ",".join(self.accounts)})
+        self.assertIn("No account is logged in", p.stderr)
+        self.assertEqual(self.state()["tasks"]["a"]["status"], "pending")
+
+    def test_an_overloaded_api_is_retried_without_cooling_down_the_account(self):
+        self.accounts = self.accounts[:1]  # one account: a cooldown would stall the run
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), timeout=60,
+                     env={"FAKE_OVERLOAD_FIRST": "3", "MULTICLAUDE_RETRY_DELAY": "0"})
+        events = [c["event"] for c in self.calls()]
+        self.assertEqual(events, ["overloaded"] * 3 + ["done"], "overload must not use up the error retries")
+        self.assertEqual(self.state()["tasks"]["a"]["status"], "done")
+
+    def test_a_task_gives_up_after_repeated_overload(self):
+        plan = self.write_plan([{"id": "a", "prompt": "x"}, {"id": "b", "prompt": "y", "depends_on": ["a"]}])
+        self.run_cli("run", plan, timeout=90, env={"FAKE_OVERLOAD_FIRST": "99", "MULTICLAUDE_RETRY_DELAY": "0"})
+        tasks = self.state()["tasks"]
+        self.assertEqual((tasks["a"]["status"], tasks["b"]["status"]), ("failed", "skipped"))
+        self.assertEqual(len(self.calls()), 5)
+
+    # ------------------------------------------------------------------ partial results
+
+    def test_a_partial_result_is_shown_as_partial_and_passed_on_to_dependents(self):
+        plan = self.write_plan([{"id": "a", "prompt": "x"}, {"id": "b", "prompt": "y", "depends_on": ["a"]}])
+        out = self.run_cli("run", plan, env={"FAKE_PARTIAL_TASKS": "a"}).stdout
+        tasks = self.state()["tasks"]
+        self.assertEqual((tasks["a"]["status"], tasks["b"]["status"]), ("partial", "done"))
+        self.assertIn("| partial |", out)
+        self.assertIn("Partial: a", out)
+        prompts = {json.loads(f.read_text().splitlines()[0])["task"]: json.loads(f.read_text().splitlines()[0])["prompt"]
+                   for f in self.tmp.glob("account*/projects/*/*.jsonl")}
+        self.assertIn("(PARTIAL", prompts["b"], "a dependent worker must be told its input is incomplete")
+
+    # ------------------------------------------------------------------ sessions
+
+    def test_a_worker_that_dies_without_output_is_resumed_in_the_same_session(self):
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), env={"FAKE_DIE_ONCE": "a"})
+        died, done = [c for c in self.calls() if c["task"] == "a"]
+        self.assertEqual((died["event"], done["event"]), ("died", "done"))
+        self.assertTrue(died["new_session"], "the engine chooses the session id itself")
+        self.assertEqual(done["resume"], died["new_session"], "the retry must continue the session that died")
+        self.assertEqual(self.state()["tasks"]["a"]["session_id"], died["new_session"])
+
+    def test_run_continues_the_same_session_after_the_engine_was_killed(self):
+        pidfile = self.tmp / "pids.txt"
+        plan = self.write_plan([{"id": "a", "prompt": "x"}])
+        engine = subprocess.Popen([sys.executable, str(ENGINE), "run", plan], cwd=self.project,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  env=self.cli_env(env={"FAKE_HANG_TASKS": "a", "FAKE_PIDFILE": str(pidfile)}))
+        try:
+            self.assertTrue(wait_for(lambda: pidfile.exists() and len(pidfile.read_text().split()) == 2),
+                            "the worker never started")
+            worker = int(pidfile.read_text().split()[0])
+            engine.kill()  # kill -9: nothing gets a chance to clean up
+            engine.wait(timeout=10)
+        finally:
+            if engine.poll() is None:
+                engine.kill()
+            os.killpg(worker, signal.SIGKILL)
+        sid = self.state()["tasks"]["a"]["session_id"]
+        self.assertTrue(sid, "the session id must be on disk before the worker is started")
+        self.run_cli("resume")
+        last = self.calls()[-1]
+        self.assertEqual((last["event"], last["resume"]), ("done", sid))
+        self.assertEqual(self.state()["tasks"]["a"]["status"], "done")
+
+    def test_a_lost_transcript_starts_a_new_session_with_the_same_id(self):
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), "--no-wait", limited=self.accounts)
+        sid = self.state()["tasks"]["a"]["session_id"]
+        for transcript in Path(self.tmp).glob("account*/projects/*/*.jsonl"):
+            transcript.unlink()
+        self.run_cli("resume")
+        last = self.calls()[-1]
+        self.assertEqual(last["event"], "done", self.calls())
+        self.assertEqual((last["new_session"], last["resume"]), (sid, None))
+
+    def test_migrating_a_session_keeps_the_project_folder_name_of_the_source(self):
+        engine = load_engine()
+        src, dst = self.tmp / "src", self.tmp / "dst"
+        (src / "projects" / "some-other-slug").mkdir(parents=True)
+        (src / "projects" / "some-other-slug" / "abc.jsonl").write_text("{}\n")
+        self.assertTrue(engine.migrate_session("abc", str(src), str(dst), str(self.project)))
+        self.assertTrue((dst / "projects" / "some-other-slug" / "abc.jsonl").exists())
 
     # ------------------------------------------------------------------ the default account (~/.claude)
 
