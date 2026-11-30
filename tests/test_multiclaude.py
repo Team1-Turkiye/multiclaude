@@ -293,6 +293,98 @@ class MulticlaudeTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: not any(pid_alive(p) for p in pids), 10), "a worker process survived")
         self.assertIn(self.state()["tasks"]["a"]["status"], ("pending", "running"))
 
+    # ------------------------------------------------------------------ file scopes
+
+    def test_scope_overlap_is_found_without_inventing_any(self):
+        overlap = load_engine().scopes_overlap
+        overlapping = [
+            ("package.json", "package.json"), ("src/**", "src/db/**"), ("src/db", "src/db/schema.ts"),
+            ("src/*.ts", "src/index.ts"), ("src/**", "src/**/*.test.ts"), ("**", "docs/readme.md"),
+            ("./src/", "src/a.ts"), ("src/*", "src/*.ts"), ("**/*.ts", "src/a.ts"),
+        ]
+        separate = [
+            ("src/a/**", "src/b/**"), ("src/*.ts", "src/*.tsx"), ("src/*", "src/db/x.ts"),
+            ("README.md", "docs/**"), ("src/db", "src/dbx/a.ts"), ("a.txt", "b.txt"),
+        ]
+        for a, b in overlapping:
+            with self.subTest(a=a, b=b):
+                self.assertTrue(overlap(a, b) and overlap(b, a))
+        for a, b in separate:
+            with self.subTest(a=a, b=b):
+                self.assertFalse(overlap(a, b) or overlap(b, a))
+
+    def test_tasks_that_can_run_together_must_not_share_files(self):
+        shared = [{"id": "a", "prompt": "x", "files": ["src/**"]}, {"id": "b", "prompt": "y", "files": ["src/db/**"]}]
+        self.assert_plan_rejected(self.write_plan(shared), "'a' and 'b' can run at the same time", "src/db/**")
+        # Ordering them, directly or through a third task, makes the overlap fine.
+        direct = [shared[0], {**shared[1], "depends_on": ["a"]}]
+        chain = [shared[0], {"id": "m", "prompt": "m", "depends_on": ["a"]}, {**shared[1], "depends_on": ["m"]}]
+        for name, tasks in (("directly", direct), ("through another task", chain)):
+            with self.subTest(name):
+                self.run_cli("run", self.write_plan(tasks, name=name.replace(" ", "-")))
+        self.assertTrue(all(t["status"] == "done" for t in self.state()["tasks"].values()))
+
+    def test_the_example_plan_is_valid(self):
+        plan = json.loads((ROOT / "examples" / "plan.json").read_text())
+        load_engine().validate_plan(plan)
+
+    def test_a_worker_that_changed_files_outside_its_scope_is_flagged(self):
+        plan = self.write_plan([
+            {"id": "a", "prompt": "x", "files": ["src/**"]},       # a.txt is not under src/
+            {"id": "b", "prompt": "y", "files": ["b.txt"]},        # b.txt is its own file
+            {"id": "c", "prompt": "z"},                            # no scope given: nothing to check
+        ])
+        out = self.run_cli("run", plan).stdout
+        tasks = self.state()["tasks"]
+        self.assertEqual((tasks["a"]["out_of_scope"], tasks["b"]["out_of_scope"], tasks["c"]["out_of_scope"]),
+                         (["a.txt"], [], []))
+        self.assertIn("Outside its scope: a.txt", out)
+        self.assertEqual(tasks["a"]["status"], "done", "a warning, not a failure")
+
+    def test_out_of_scope_handles_absolute_paths_and_folders(self):
+        out_of_scope = load_engine().out_of_scope
+        t = {"files": ["src/**", "docs"]}
+        cwd = str(self.project)
+        changed = ["src/a.ts", f"{cwd}/src/b.ts", "src/db", "docs/x/y.md", "./src/c.ts", f"{self.tmp}/elsewhere.txt", "README.md"]
+        self.assertEqual(out_of_scope(t, changed, cwd), [f"{self.tmp}/elsewhere.txt", "README.md"])
+
+    # ------------------------------------------------------------------ what workers may do
+
+    def test_workers_may_not_rewrite_the_shared_tree(self):
+        self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]))
+        denied = self.calls()[-1]["disallowed"].split(",")
+        for command in ("commit", "reset", "checkout", "stash", "clean", "rebase", "push"):
+            for shape in (f"Bash(git {command}*)", f"Bash(git * {command} *)", f"Bash(git * {command})"):
+                self.assertIn(shape, denied)
+
+    def test_budget_is_passed_on_per_task_and_as_a_default(self):
+        plan = self.write_plan([{"id": "a", "prompt": "x", "max_budget_usd": 0.5}, {"id": "b", "prompt": "y"}])
+        self.run_cli("run", plan, "--max-budget-usd", "2.5")
+        budgets = {c["task"]: c["max_budget"] for c in self.calls()}
+        self.assertEqual(budgets, {"a": "0.5", "b": "2.5"})
+        self.run_cli("run", self.write_plan([{"id": "c", "prompt": "z"}]))
+        self.assertIsNone(self.calls()[-1]["max_budget"], "no budget unless asked for one")
+
+    def test_a_task_that_ran_out_of_budget_is_not_retried(self):
+        plan = self.write_plan([{"id": "a", "prompt": "x", "max_budget_usd": 1}, {"id": "b", "prompt": "y", "depends_on": ["a"]}])
+        self.run_cli("run", plan, env={"FAKE_BUDGET_TASKS": "a"})
+        tasks = self.state()["tasks"]
+        self.assertEqual((tasks["a"]["status"], tasks["b"]["status"]), ("failed", "skipped"))
+        self.assertIn("Reached maximum budget", tasks["a"]["report"]["summary"])
+        self.assertIn("max_budget_usd", tasks["a"]["report"]["summary"])
+        self.assertEqual(len(self.calls()), 1, "a second attempt would only spend the budget again")
+        self.assertEqual(tasks["a"]["cost"], 1.2, "what the worker spent is still counted")
+
+    def test_budgets_must_be_positive_numbers(self):
+        for bad in (0, -1, "5", True, None, []):
+            with self.subTest(bad=bad):
+                self.assert_plan_rejected(self.write_raw_plan(
+                    {"tasks": [{"id": "a", "prompt": "x", "max_budget_usd": bad}]}), "max_budget_usd")
+        p = self.run_cli("run", self.write_plan([{"id": "a", "prompt": "x"}]), "--max-budget-usd", "0",
+                         check=False, timeout=30)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("greater than 0", p.stderr)
+
     # ------------------------------------------------------------------ telling errors apart
 
     def test_classify_tells_limits_logins_and_outages_apart(self):

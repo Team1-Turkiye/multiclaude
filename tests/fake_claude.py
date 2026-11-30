@@ -17,6 +17,7 @@ Behaviour is controlled by env vars (comma-separated lists unless noted):
   FAKE_DIE_ONCE          task ids whose first call dies without any output, after the transcript exists
   FAKE_HANG_TASKS        task ids that start a child process and then never finish
   FAKE_PARTIAL_TASKS     task ids that report status "partial"
+  FAKE_BUDGET_TASKS      task ids that stop with the real CLI's "maximum budget reached" error (no `result` field)
   FAKE_PIDFILE           file that receives the pids of a hanging worker and its child
   FAKE_LOG               file to append one JSON line per invocation to
 """
@@ -55,6 +56,7 @@ def log(event):
         with open(os.environ["FAKE_LOG"], "a") as f:
             f.write(json.dumps({"account": cfg, "model": model, "resume": resume, "effort": effort,
                                 "session": sid, "new_session": new_sid, "config_dir_set": bool(cfg_env),
+                                "disallowed": opt("--disallowedTools"), "max_budget": opt("--max-budget-usd"),
                                 **event}) + "\n")
 
 
@@ -100,6 +102,11 @@ if task_id in env_list("FAKE_HANG_TASKS"):
             f.write(f"{os.getpid()}\n{child.pid}\n")
     log({"event": "hang", "task": task_id})
     time.sleep(600)
+
+if task_id in env_list("FAKE_BUDGET_TASKS"):
+    log({"event": "budget", "task": task_id})
+    fail({"subtype": "error_max_budget_usd", "terminal_reason": "budget_exhausted",
+          "errors": ["Reached maximum budget ($1.0)"], "total_cost_usd": 1.2})
 
 if cfg in env_list("FAKE_AUTH_FAIL_ACCOUNTS"):
     log({"event": "auth", "task": task_id})

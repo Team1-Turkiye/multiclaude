@@ -68,6 +68,12 @@ Other workers are editing other files at the same time.
 RESUME_PROMPT = ("Your previous session was interrupted (usage limit / error). Files you already wrote are "
                  "still on disk. Check where you left off and FINISH the task, then give the final report.")
 
+# Git commands that rewrite the shared tree or history. The three shapes of each also catch
+# `git -C . commit` and `git -c x=y commit`, not only `git commit`.
+GIT_REWRITES = ("commit", "reset", "checkout", "switch", "restore", "stash", "clean", "rebase", "merge",
+                "cherry-pick", "revert", "pull", "push")
+DENIED_TOOLS = ",".join(f"Bash(git {g}*),Bash(git * {g} *),Bash(git * {g})" for g in GIT_REWRITES)
+
 REPORT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -169,6 +175,66 @@ def migrate_session(sid: str, src_dir: str, dst_dir: str, cwd: str) -> bool:
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
+# ---------------------------------------------------------------- file scopes
+
+def _norm_path(p: str) -> str:
+    p = p.strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    p = p.rstrip("/")
+    return "**" if p in ("", ".") else p
+
+
+def _glob_re(pattern: str):
+    """`**` crosses folders; `*` and `?` stay inside one folder."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
+def scope_matches(pattern: str, path: str) -> bool:
+    """Does a `files` entry claim this path? A plain name (no wildcard) also claims everything under it."""
+    if _glob_re(pattern).match(path):
+        return True
+    return not any(c in pattern for c in "*?") and path.startswith(pattern + "/")
+
+
+def scopes_overlap(a: str, b: str) -> bool:
+    """Best effort: is there a path both entries claim? It can miss glob-against-glob overlaps, never invents one."""
+    def witness(p: str) -> str:  # one concrete path the entry claims
+        return p.replace("**", "\0").replace("*", "x").replace("?", "x").replace("\0", "x/y")
+    a, b = _norm_path(a), _norm_path(b)
+    return a == b or scope_matches(a, witness(b)) or scope_matches(b, witness(a))
+
+
+def out_of_scope(t: dict, changed: list, cwd: str) -> list:
+    """Files a worker reported as changed that none of its `files` entries claim (no `files`, nothing to check)."""
+    scope = [_norm_path(f) for f in t.get("files") or []]
+    if not scope:
+        return []
+    out = []
+    for f in map(str, changed):
+        path = _norm_path(os.path.relpath(os.path.realpath(f), os.path.realpath(cwd)) if os.path.isabs(f) else f)
+        if not any(scope_matches(e, path) or scope_matches(e, path + "/x") for e in scope):
+            out.append(f)
+    return out
+
+
 def validate_plan(plan) -> None:
     """Exit with a clear `Plan error:` before anything runs, instead of crashing or hanging halfway through."""
     def bad(msg: str):
@@ -207,6 +273,9 @@ def validate_plan(plan) -> None:
             bad(f"{tid}: 'depends_on' must be a list of task ids")
         if t.get("files") is not None and not str_list(t["files"]):
             bad(f"{tid}: 'files' must be a list of paths")
+        budget = t.get("max_budget_usd")
+        if "max_budget_usd" in t and (isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget <= 0):
+            bad(f"{tid}: 'max_budget_usd' must be a positive number")
         for d in t.get("depends_on", []):
             if d not in ids:
                 bad(f"{tid} -> unknown dependency {d}")
@@ -226,6 +295,25 @@ def validate_plan(plan) -> None:
             path.append(cur)
             cur = next(d for d in deps[cur] if d in left)
         bad("dependency cycle: " + " -> ".join(path[path.index(cur):] + [cur]))
+    # Tasks that can run at the same time share one working tree, so their files must not overlap.
+    before: dict = {}
+
+    def must_finish_before(tid: str) -> set:
+        if tid not in before:
+            before[tid] = set()
+            for d in deps[tid]:
+                before[tid] |= {d} | must_finish_before(d)
+        return before[tid]
+
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            if a in must_finish_before(b) or b in must_finish_before(a):
+                continue
+            for fa in next(t for t in tasks if t["id"] == a).get("files") or []:
+                for fb in next(t for t in tasks if t["id"] == b).get("files") or []:
+                    if scopes_overlap(fa, fb):
+                        bad(f"tasks '{a}' and '{b}' can run at the same time but both claim files ('{fa}' and "
+                            f"'{fb}'). Make one depend on the other, or give them separate files")
 
 
 class Run:
@@ -302,6 +390,9 @@ def call_claude(account: dict, t: dict, prompt: str, cwd: str, sid: str, resume:
     if t.get("effort"):
         cmd += ["--effort", t["effort"]]
     cmd += ["--resume", sid] if resume else ["--session-id", sid]
+    cmd += ["--disallowedTools", DENIED_TOOLS]  # the rule "never rewrite the shared tree", enforced and not only asked
+    if t.get("max_budget_usd"):
+        cmd += ["--max-budget-usd", str(t["max_budget_usd"])]
     env = {**os.environ, "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "PYTHONDONTWRITEBYTECODE": "1"}
     for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
         env.pop(k, None)
@@ -330,14 +421,22 @@ def call_claude(account: dict, t: dict, prompt: str, cwd: str, sid: str, resume:
         return {"is_error": True, "result": (out + "\n" + err).strip()[-1500:]}
 
 
+def error_text(data: dict) -> str:
+    """The CLI puts an error in `result`, or in `errors` (for example when the budget ran out)."""
+    return str(data.get("result") or "; ".join(map(str, data.get("errors") or [])) or data.get("subtype") or "")
+
+
 def classify(data: dict) -> str:
-    """What a worker call ended in: ok, limit (this account is out of usage), auth (this account is not logged in),
-    transient (the API is overloaded or down, any account would do), timeout, or error."""
+    """What a worker call ended in: ok, budget (the worker spent its max_budget_usd), limit (this account is out of
+    usage), auth (this account is not logged in), transient (the API is overloaded or down, any account would do),
+    timeout, or error."""
     if data.get("_timeout"):
         return "timeout"
     if not data.get("is_error"):
         return "ok" if data.get("structured_output") else "error"
-    status, text = data.get("api_error_status"), str(data.get("result", ""))
+    if data.get("subtype") == "error_max_budget_usd" or data.get("terminal_reason") == "budget_exhausted":
+        return "budget"
+    status, text = data.get("api_error_status"), error_text(data)
     if status in (401, 403) or AUTH_RE.search(text):
         return "auth"
     if status == 429 or LIMIT_RE.search(text):
@@ -461,7 +560,7 @@ class Scheduler:
             t["cost"] += data.get("total_cost_usd") or 0.0
             if data.get("session_id"):
                 t["session_id"] = data["session_id"]
-            kind, text = classify(data), str(data.get("result"))
+            kind, text = classify(data), error_text(data)
             t["attempts"].append({"account": account["email"], "seconds": round(dt), "kind": kind,
                                   "error": text[:300] if data.get("is_error") else None})
 
@@ -471,7 +570,9 @@ class Scheduler:
                                "verification": "", "notes": ""}
                 log(f"✗ {t['id']} failed")
 
-            if kind == "limit":
+            if kind == "budget":  # retrying would only spend the same budget again
+                give_up(f"{text}. Raise max_budget_usd and run the task again.")
+            elif kind == "limit":
                 account["limited_until"] = cooldown_until(text)
                 t["status"] = "pending"
                 log(f"⛔ {account['email']} hit its limit (back in {(account['limited_until'] - time.time()) / 60:.0f}"
@@ -502,6 +603,9 @@ class Scheduler:
                 t["status"] = {"failed": "failed", "partial": "partial"}.get(rep.get("status"), "done")
                 mark = {"done": "✓", "partial": "◐", "failed": "✗"}[t["status"]]
                 log(f"{mark} {t['id']} {rep.get('status')} ({t['seconds']:.0f}s)")
+                t["out_of_scope"] = out_of_scope(t, rep.get("files_changed") or [], run.cwd)
+                if t["out_of_scope"]:
+                    log(f"⚠ {t['id']} changed files outside its scope: {', '.join(t['out_of_scope'][:5])}")
             run.save()
 
     def loop(self) -> None:
@@ -574,6 +678,8 @@ def report(run: Run) -> str:
             lines.append("Verification: " + r["verification"])
         if r.get("notes"):
             lines.append("Notes: " + r["notes"])
+        if t.get("out_of_scope"):
+            lines.append("⚠ Outside its scope: " + ", ".join(t["out_of_scope"]))
         lines.append("")
     if run.state.get("git_base"):
         stat = subprocess.run(["git", "diff", "--stat", run.state["git_base"]], cwd=run.cwd,
@@ -625,6 +731,9 @@ def execute_run(run: Run, args) -> None:
     accounts = discover_accounts()
     log(f"{len(run.tasks)} tasks, {len(accounts)} accounts ({', '.join(a['email'] for a in accounts)}), "
         f"parallel={args.parallel} → {run.dir}")
+    if args.max_budget_usd:
+        for t in run.tasks.values():
+            t.setdefault("max_budget_usd", args.max_budget_usd)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # the exit handler then stops the workers
     try:
         Scheduler(run, accounts, args.parallel, args.timeout, not args.no_wait).loop()
@@ -646,12 +755,19 @@ def main() -> None:
         p.add_argument("--parallel", type=int, default=int(os.environ.get("MULTICLAUDE_PARALLEL", 4)))
         p.add_argument("--timeout", type=int, default=3600, help="seconds per task")
         p.add_argument("--no-wait", action="store_true", help="exit instead of waiting when all accounts are limited")
+        p.add_argument("--max-budget-usd", type=float, help="spending limit per worker call, for tasks without "
+                       "their own max_budget_usd (env: MULTICLAUDE_MAX_BUDGET_USD)")
     sub.add_parser("status").add_argument("target", nargs="?")
     sub.add_parser("accounts")
     args = ap.parse_args()
     cwd = Path.cwd()
     if args.cmd in ("run", "resume") and (args.parallel < 1 or args.timeout < 1):
         ap.error("--parallel and --timeout must be at least 1")
+    if args.cmd in ("run", "resume"):
+        if args.max_budget_usd is None and os.environ.get("MULTICLAUDE_MAX_BUDGET_USD"):
+            args.max_budget_usd = float(os.environ["MULTICLAUDE_MAX_BUDGET_USD"])
+        if args.max_budget_usd is not None and args.max_budget_usd <= 0:
+            ap.error("--max-budget-usd must be greater than 0")
 
     if args.cmd == "accounts":
         for a in discover_accounts():

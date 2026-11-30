@@ -148,6 +148,7 @@ multiclaude accounts             # list discovered accounts
 | Option / env | Default | Meaning |
 |---|---|---|
 | `--parallel N` / `MULTICLAUDE_PARALLEL` | `4` | Max workers at once |
+| `--max-budget-usd N` / `MULTICLAUDE_MAX_BUDGET_USD` | none | Spending limit per worker call, for tasks without their own `max_budget_usd` |
 | `--timeout SECONDS` | `3600` | Per task attempt |
 | `--no-wait` | off | Exit instead of waiting when every account is limited |
 | `MULTICLAUDE_ACCOUNTS` | `~/.claude,~/.claude_*` | Config dirs to use |
@@ -179,7 +180,8 @@ multiclaude accounts             # list discovered accounts
 | `tier` | | `opus` · `sonnet` (default) · `haiku` |
 | `effort` | | `low` · `medium` · `high` · `xhigh` · `max` |
 | `depends_on` | | Task ids that must finish first. Their summaries are passed to this worker. |
-| `files` | | Paths/globs this task owns. Tasks that run at the same time must not overlap. |
+| `files` | | Paths/globs this task owns (`*`, `**` and `?` work; a plain folder name claims everything under it). The plan is rejected if two tasks that can run at the same time claim the same files. |
+| `max_budget_usd` | | Spending limit for one worker call, in API-equivalent dollars. A task that reaches it fails and is not retried. |
 | `use_skills` | | `true` re-enables Claude Code skills for this worker (off by default) |
 | `title` | | Shown in reports |
 
@@ -189,7 +191,7 @@ Each run writes to `.multiclaude/<timestamp>-<name>/`: `plan.json`, `state.json`
 
 ## Safety
 
-- **Workers run with `--permission-mode bypassPermissions`** in your working tree, so they can edit files and run commands without asking. Their instructions forbid rewriting git history and editing outside their scope. Still, start from a clean commit and only use multiclaude in repos you trust.
+- **Workers run with `--permission-mode bypassPermissions`** in your working tree, so they can edit files and run commands without asking. Their instructions forbid rewriting git history and editing outside their scope. The git part is enforced: `commit`, `reset`, `checkout`, `switch`, `restore`, `stash`, `clean`, `rebase`, `merge`, `cherry-pick`, `revert`, `pull` and `push` are denied to workers, including forms like `git -C . commit`. This is a guardrail, not a sandbox: a worker could still reach git some other way, for example through a script. The scope is checked after the fact: files a worker reports outside its `files` are flagged in the report. Still, start from a clean commit and only use multiclaude in repos you trust.
 - **Nothing is committed automatically.**
 - **Costs in reports are estimates.** They are API-equivalent figures from the CLI, not a bill.
 - **Use only accounts you're entitled to use**, for example your personal and work seats. Make sure your usage follows [Anthropic's terms](https://www.anthropic.com/legal). This is an independent community project, not affiliated with or endorsed by Anthropic.
@@ -211,7 +213,7 @@ Subagents run inside one session on one account, so they share its usage limit. 
 <details>
 <summary><b>What if two workers edit the same file?</b></summary>
 
-The plan gives each task its own `files` scope, and tasks that run at the same time must not overlap. Shared files (types, schema, `package.json`) go into an early foundation task that the others depend on. Workers are told to stay inside their scope and to mention any exception in their report.
+The plan gives each task its own `files` scope, and the engine rejects a plan in which tasks that can run at the same time claim the same files (it finds the overlaps it can prove, so keep scopes clearly separate). Shared files (types, schema, `package.json`) go into an early foundation task that the others depend on. Workers are told to stay inside their scope and to mention any exception in their report.
 </details>
 
 <details>
